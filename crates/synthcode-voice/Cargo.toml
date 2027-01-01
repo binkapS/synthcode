@@ -21,7 +21,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 sha2 = "0.10.9"
 ureq = { workspace = true }
-ptts = { version = "0.4.2", optional = true }
+ptts = { version = "0.4.2", features = ["hf"], optional = true }
 cpal = { version = "0.18.2", optional = true }
 ort = { version = "2.0.0-rc.15", optional = true }
 moonshine-rs = { version = "0.2.9", optional = true }
