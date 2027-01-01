@@ -74,7 +74,12 @@ pub fn parse_unified_patch(patch: &str) -> Result<Vec<FilePatch>, PatchError> {
             if let Some(s) = raw.strip_prefix('-') {
                 // Check if this is actually the next file's `--- a/...` header.
                 if raw.starts_with("--- a/") || raw.starts_with("--- /dev/null") {
-                    flush_file(&mut files, &mut current_path, &mut current_hunks, &mut current_hunk);
+                    flush_file(
+                        &mut files,
+                        &mut current_path,
+                        &mut current_hunks,
+                        &mut current_hunk,
+                    );
                     continue;
                 }
                 h.lines.push(HunkLine::Remove(s.to_string()));
@@ -82,7 +87,12 @@ pub fn parse_unified_patch(patch: &str) -> Result<Vec<FilePatch>, PatchError> {
             }
             if let Some(s) = raw.strip_prefix('+') {
                 if raw.starts_with("+++ b/") || raw.starts_with("+++ /dev/null") {
-                    flush_file(&mut files, &mut current_path, &mut current_hunks, &mut current_hunk);
+                    flush_file(
+                        &mut files,
+                        &mut current_path,
+                        &mut current_hunks,
+                        &mut current_hunk,
+                    );
                     let p = raw
                         .trim_start_matches("+++ ")
                         .trim()
@@ -106,7 +116,12 @@ pub fn parse_unified_patch(patch: &str) -> Result<Vec<FilePatch>, PatchError> {
             continue;
         }
         if let Some(rest) = raw.strip_prefix("+++ ") {
-            flush_file(&mut files, &mut current_path, &mut current_hunks, &mut current_hunk);
+            flush_file(
+                &mut files,
+                &mut current_path,
+                &mut current_hunks,
+                &mut current_hunk,
+            );
             let p = rest
                 .trim()
                 .strip_prefix("b/")
@@ -125,7 +140,12 @@ pub fn parse_unified_patch(patch: &str) -> Result<Vec<FilePatch>, PatchError> {
         }
     }
 
-    flush_file(&mut files, &mut current_path, &mut current_hunks, &mut current_hunk);
+    flush_file(
+        &mut files,
+        &mut current_path,
+        &mut current_hunks,
+        &mut current_hunk,
+    );
     if files.is_empty() {
         return Err(PatchError::InvalidFormat("no file headers found".into()));
     }
@@ -150,7 +170,11 @@ pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String, PatchError>
     if hunks.is_empty() {
         return Err(PatchError::InvalidFormat("patch contains no hunks".into()));
     }
-    let line_ending = if original.contains("\r\n") { "\r\n" } else { "\n" };
+    let line_ending = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let had_trailing_nl = original.ends_with('\n');
     let mut lines: Vec<String> = original.lines().map(ToOwned::to_owned).collect();
     let mut offset: isize = 0;

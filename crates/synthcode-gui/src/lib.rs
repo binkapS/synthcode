@@ -58,7 +58,11 @@ pub struct GuiWorkbenchState {
 }
 
 impl GuiWorkbenchState {
-    pub fn new(workspace: impl Into<String>, provider: impl Into<String>, model: impl Into<String>) -> Self {
+    pub fn new(
+        workspace: impl Into<String>,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
         Self {
             workspace: workspace.into(),
             provider: provider.into(),

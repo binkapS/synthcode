@@ -55,10 +55,11 @@ impl TtsWorker {
                                 generation,
                                 text: text.clone(),
                             });
-                            let res = engine.synthesize_stream(&text, &voice, &cancel, &mut |chunk| {
-                                let _ = evt_tx.send(WorkerEvent::Chunk { generation, chunk });
-                                Ok(())
-                            });
+                            let res =
+                                engine.synthesize_stream(&text, &voice, &cancel, &mut |chunk| {
+                                    let _ = evt_tx.send(WorkerEvent::Chunk { generation, chunk });
+                                    Ok(())
+                                });
                             match res {
                                 Ok(()) => {
                                     let _ = evt_tx.send(WorkerEvent::Finished { generation });

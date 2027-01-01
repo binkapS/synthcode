@@ -163,7 +163,11 @@ pub fn find_voice(voices_dir: &Path, name: &str) -> Option<VoiceEntry> {
         .find(|v| v.id.eq_ignore_ascii_case(name))
 }
 
-pub fn filter_catalog(entries: &[VoiceEntry], group: Option<VoiceGroup>, query: Option<&str>) -> Vec<VoiceEntry> {
+pub fn filter_catalog(
+    entries: &[VoiceEntry],
+    group: Option<VoiceGroup>,
+    query: Option<&str>,
+) -> Vec<VoiceEntry> {
     let q = query.map(|s| s.to_ascii_lowercase());
     entries
         .iter()

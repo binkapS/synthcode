@@ -110,11 +110,7 @@ impl SnapshotStore {
         let meta = fs::read_to_string(&meta_path)?;
         let mut lines = meta.lines();
         let existed = lines.next().unwrap_or("0") == "1";
-        let target = PathBuf::from(
-            lines
-                .next()
-                .ok_or(SnapshotError::NothingToUndo)?,
-        );
+        let target = PathBuf::from(lines.next().ok_or(SnapshotError::NothingToUndo)?);
         let backup_path = dir.join("last.bak");
         if existed {
             let bytes = fs::read(&backup_path)?;

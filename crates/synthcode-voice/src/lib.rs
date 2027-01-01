@@ -16,8 +16,8 @@ pub mod moonshine;
 pub mod phonon;
 pub mod worker;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use thiserror::Error;
 
 pub const PHONON_SAMPLE_RATE: u32 = 24_000;
@@ -70,11 +70,8 @@ pub trait TtsEngine: Send + Sync {
 
 /// Pluggable Speech-to-Text backend trait (Moonshine ONNX implementation in `voice-stt`).
 pub trait SttEngine: Send + Sync {
-    fn transcribe_pcm16k(
-        &self,
-        samples: &[f32],
-        cancel: &AtomicBool,
-    ) -> Result<String, VoiceError>;
+    fn transcribe_pcm16k(&self, samples: &[f32], cancel: &AtomicBool)
+    -> Result<String, VoiceError>;
 }
 
 /// Coordinates instant barge-in cancellation across TTS playback and STT listening.
@@ -138,7 +135,10 @@ mod tests {
         assert!(spoken.contains("hash a3f9"));
         assert!(!spoken.contains("fn main()"));
 
-        let alerts = normalize_for_speech("```rust\nlet secret = 1;\n```\nSee [docs](https://example.com) now.", VoiceVerbosity::Alerts);
+        let alerts = normalize_for_speech(
+            "```rust\nlet secret = 1;\n```\nSee [docs](https://example.com) now.",
+            VoiceVerbosity::Alerts,
+        );
         assert_eq!(alerts, "See docs now.");
     }
 
@@ -233,9 +233,18 @@ mod tests {
 
         let w = worker::TtsWorker::spawn(Box::new(MockTts), BargeInController::new());
         w.speak("build ok", VoiceSpec::default());
-        assert!(matches!(w.events.recv().unwrap(), worker::WorkerEvent::Started { .. }));
-        assert!(matches!(w.events.recv().unwrap(), worker::WorkerEvent::Chunk { .. }));
-        assert!(matches!(w.events.recv().unwrap(), worker::WorkerEvent::Finished { .. }));
+        assert!(matches!(
+            w.events.recv().unwrap(),
+            worker::WorkerEvent::Started { .. }
+        ));
+        assert!(matches!(
+            w.events.recv().unwrap(),
+            worker::WorkerEvent::Chunk { .. }
+        ));
+        assert!(matches!(
+            w.events.recv().unwrap(),
+            worker::WorkerEvent::Finished { .. }
+        ));
         w.shutdown();
     }
 }

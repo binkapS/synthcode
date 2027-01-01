@@ -68,7 +68,9 @@ pub fn list_sessions() -> Vec<String> {
         .filter_map(|e| {
             let p = e.path();
             if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-                p.file_stem().and_then(|s| s.to_str()).map(ToOwned::to_owned)
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(ToOwned::to_owned)
             } else {
                 None
             }

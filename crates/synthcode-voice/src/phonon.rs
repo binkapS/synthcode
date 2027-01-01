@@ -35,7 +35,9 @@ impl PhononNativeEngine {
         {
             let voice_file = paths.voices_dir.join(local_name);
             if voice_file.exists() {
-                builder = builder.add_voice(&entry.name, voice_file).voice(&entry.name);
+                builder = builder
+                    .add_voice(&entry.name, voice_file)
+                    .voice(&entry.name);
             }
         }
 
@@ -72,8 +74,8 @@ impl TtsEngine for PhononNativeEngine {
             if cancel.load(Ordering::Acquire) {
                 return Err(VoiceError::Cancelled);
             }
-            let pcm_f32: Vec<f32> = chunk_res
-                .map_err(|e| VoiceError::Runtime(format!("Phonon chunk error: {e}")))?;
+            let pcm_f32: Vec<f32> =
+                chunk_res.map_err(|e| VoiceError::Runtime(format!("Phonon chunk error: {e}")))?;
             let samples: Vec<i16> = pcm_f32
                 .into_iter()
                 .map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)

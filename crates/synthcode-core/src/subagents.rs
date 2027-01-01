@@ -4,8 +4,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use synthcode_config::{PermissionMode, SubagentConfig};
 use synthcode_tools::snapshot::{create_git_worktree, remove_git_worktree};
 use thiserror::Error;
@@ -179,7 +179,11 @@ impl SubagentManager {
         Ok((record, cancel))
     }
 
-    pub fn stop(&mut self, repo_root: &std::path::Path, id: &str) -> Result<SubagentRecord, SubagentError> {
+    pub fn stop(
+        &mut self,
+        repo_root: &std::path::Path,
+        id: &str,
+    ) -> Result<SubagentRecord, SubagentError> {
         let cancel = self
             .cancels
             .get(id)
@@ -201,7 +205,13 @@ impl SubagentManager {
         Ok(rec.clone())
     }
 
-    pub fn complete(&mut self, repo_root: &std::path::Path, id: &str, summary: String, touched_files: Vec<String>) {
+    pub fn complete(
+        &mut self,
+        repo_root: &std::path::Path,
+        id: &str,
+        summary: String,
+        touched_files: Vec<String>,
+    ) {
         if let Some(rec) = self.records.get_mut(id) {
             rec.status = SubagentStatus::Completed;
             rec.summary = summary;

@@ -98,9 +98,7 @@ pub fn resolve_voice_in_manifest(jsonl: &str, query: &str) -> Option<CatalogMani
         let Ok(entry) = serde_json::from_str::<CatalogManifestEntry>(trimmed) else {
             continue;
         };
-        if entry.name.to_ascii_lowercase() == q_lower
-            || entry.voice_id.as_deref() == Some(query)
-        {
+        if entry.name.to_ascii_lowercase() == q_lower || entry.voice_id.as_deref() == Some(query) {
             return Some(entry);
         }
     }
@@ -135,7 +133,9 @@ pub fn download_phonon_voice(
     if rel.is_empty()
         || rel.starts_with('/')
         || rel.contains('\\')
-        || rel.split('/').any(|p| p.is_empty() || p == "." || p == "..")
+        || rel
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -190,7 +190,10 @@ pub fn download_moonshine_model(
     let mut downloaded = Vec::new();
     for (remote, local) in [
         ("onnx/encoder_model.onnx", "encoder_model.onnx"),
-        ("onnx/decoder_model_merged.onnx", "decoder_model_merged.onnx"),
+        (
+            "onnx/decoder_model_merged.onnx",
+            "decoder_model_merged.onnx",
+        ),
         ("tokenizer.json", "tokenizer.json"),
     ] {
         let dest = dest_dir.join(local);

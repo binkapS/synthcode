@@ -157,7 +157,8 @@ mod tests {
         assert_eq!(parsed["id"], 7);
         assert_eq!(parsed["method"], "tools/list");
 
-        let ok = parse_jsonrpc_response(r#"{"jsonrpc":"2.0","id":7,"result":{"tools":[]}}"#).unwrap();
+        let ok =
+            parse_jsonrpc_response(r#"{"jsonrpc":"2.0","id":7,"result":{"tools":[]}}"#).unwrap();
         assert!(ok.get("tools").is_some());
 
         let err = parse_jsonrpc_response(r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32601}}"#);

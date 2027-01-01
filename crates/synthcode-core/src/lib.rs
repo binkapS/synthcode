@@ -15,7 +15,9 @@ use synthcode_channels::{HarnessEvent, TurnStats};
 use synthcode_config::{Config, PermissionMode, redact_secrets};
 #[cfg(feature = "mcp")]
 use synthcode_tools::ToolSchema;
-use synthcode_tools::{ToolContext, execute_tool, is_mutating_tool, run_command_with_cancel, tool_schemas};
+use synthcode_tools::{
+    ToolContext, execute_tool, is_mutating_tool, run_command_with_cancel, tool_schemas,
+};
 
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are synthcode, a minimal, precise code-editing assistant. \
@@ -142,7 +144,9 @@ impl Harness {
         provider_id: &str,
         model_override: Option<&str>,
     ) -> Result<(), synthcode_config::ConfigError> {
-        let resolved = self.config.resolve_provider(Some(provider_id), model_override)?;
+        let resolved = self
+            .config
+            .resolve_provider(Some(provider_id), model_override)?;
         self.provider = build_provider(&resolved);
         Ok(())
     }
@@ -196,7 +200,10 @@ impl Harness {
                         recoverable: true,
                     });
                     // Avoid leaving a dangling user message on cancellation.
-                    if matches!(self.messages.last().map(|m| &m.role), Some(provider::Role::User)) {
+                    if matches!(
+                        self.messages.last().map(|m| &m.role),
+                        Some(provider::Role::User)
+                    ) {
                         self.messages.pop();
                     }
                     stats.duration_ms = started.elapsed().as_millis() as u64;
@@ -213,7 +220,10 @@ impl Harness {
                         message: redact_secrets(&e.to_string()),
                         recoverable: true,
                     });
-                    if matches!(self.messages.last().map(|m| &m.role), Some(provider::Role::User)) {
+                    if matches!(
+                        self.messages.last().map(|m| &m.role),
+                        Some(provider::Role::User)
+                    ) {
                         self.messages.pop();
                     }
                     stats.duration_ms = started.elapsed().as_millis() as u64;
@@ -232,8 +242,10 @@ impl Harness {
             if !resp.text.is_empty() {
                 let _ = session::append_entry(&self.session_id, "assistant", &resp.text);
             }
-            self.messages
-                .push(ChatMessage::assistant(resp.text.clone(), resp.tool_calls.clone()));
+            self.messages.push(ChatMessage::assistant(
+                resp.text.clone(),
+                resp.tool_calls.clone(),
+            ));
 
             if resp.tool_calls.is_empty() {
                 for done in self.subagents.poll_completions(&self.workspace_root) {
@@ -332,7 +344,10 @@ impl Harness {
                 return text;
             }
             "stop_subagent" => {
-                let id = args.get("subagent_id").and_then(Value::as_str).unwrap_or("");
+                let id = args
+                    .get("subagent_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let (ok, text) = match self.subagents.stop(&self.workspace_root, id) {
                     Ok(rec) => {
                         on_event(HarnessEvent::SubagentEvent {
@@ -355,7 +370,10 @@ impl Harness {
                 return text;
             }
             "send_to_subagent" => {
-                let id = args.get("subagent_id").and_then(Value::as_str).unwrap_or("");
+                let id = args
+                    .get("subagent_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let message = args
                     .get("message")
                     .and_then(Value::as_str)
@@ -443,10 +461,7 @@ impl Harness {
             if let Some((_, client)) = self.mcp_clients.iter_mut().find(|(n, _)| *n == srv_name) {
                 return match client.call_tool(&orig_name, args.clone()) {
                     Ok(val) => {
-                        let is_err = val
-                            .get("isError")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
+                        let is_err = val.get("isError").and_then(Value::as_bool).unwrap_or(false);
                         let extracted = val
                             .get("content")
                             .and_then(Value::as_array)
@@ -550,8 +565,14 @@ impl Harness {
         };
         let opt_in_worktree = args.get("worktree").and_then(Value::as_bool);
 
-        let provider_override = args.get("provider").and_then(Value::as_str).map(ToOwned::to_owned);
-        let model_override = args.get("model").and_then(Value::as_str).map(ToOwned::to_owned);
+        let provider_override = args
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let model_override = args
+            .get("model")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
 
         match self.subagents.register(
             &self.workspace_root,
@@ -639,7 +660,8 @@ impl Harness {
                         let _ = done_tx.send((child_id, final_summary, touched));
                     });
                 if let Err(e) = spawn_res {
-                    self.subagents.mark_failed(&rec.id, format!("thread spawn failed: {e}"));
+                    self.subagents
+                        .mark_failed(&rec.id, format!("thread spawn failed: {e}"));
                     return format!("error: failed to spawn subagent thread: {e}");
                 }
 
@@ -849,10 +871,7 @@ data: {\"type\":\"message_stop\"}\n";
 
         // Undo restores original bytes
         let reverted = harness.tool_ctx.snapshots.undo_last().unwrap();
-        assert_eq!(
-            std::fs::read_to_string(reverted).unwrap(),
-            "hello world\n"
-        );
+        assert_eq!(std::fs::read_to_string(reverted).unwrap(), "hello world\n");
         let _ = std::fs::remove_dir_all(&ws);
     }
 

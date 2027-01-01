@@ -1,6 +1,6 @@
 //! Optional `llama-tts` GGUF sidecar backend for `gradium/phonon-31m-en-llamacpp`.
 
-use crate::{PcmChunk, PHONON_SAMPLE_RATE, TtsEngine, VoiceError, VoiceSpec};
+use crate::{PHONON_SAMPLE_RATE, PcmChunk, TtsEngine, VoiceError, VoiceSpec};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,10 +32,8 @@ impl TtsEngine for LlamaTtsSidecar {
         if cancel.load(Ordering::Acquire) {
             return Err(VoiceError::Cancelled);
         }
-        let out_wav = std::env::temp_dir().join(format!(
-            "synthcode_phonon_{}.wav",
-            std::process::id()
-        ));
+        let out_wav =
+            std::env::temp_dir().join(format!("synthcode_phonon_{}.wav", std::process::id()));
         let status = Command::new(&self.binary)
             .arg("-m")
             .arg(&self.model_gguf)

@@ -236,12 +236,10 @@ impl LlmProvider for OpenAiCompatProvider {
             request = request.set(k, v);
         }
 
-        let resp = request
-            .send_json(body)
-            .map_err(|e| ProviderError::Http {
-                provider: self.id.clone(),
-                message: e.to_string(),
-            })?;
+        let resp = request.send_json(body).map_err(|e| ProviderError::Http {
+            provider: self.id.clone(),
+            message: e.to_string(),
+        })?;
         let is_sse = resp
             .header("Content-Type")
             .is_some_and(|ct| ct.contains("text/event-stream"));
@@ -365,7 +363,10 @@ pub fn read_openai_sse_stream<R: BufRead>(
     })
 }
 
-pub fn parse_openai_response(provider: &str, data: &Value) -> Result<ProviderResponse, ProviderError> {
+pub fn parse_openai_response(
+    provider: &str,
+    data: &Value,
+) -> Result<ProviderResponse, ProviderError> {
     let msg = data
         .get("choices")
         .and_then(Value::as_array)
@@ -385,7 +386,11 @@ pub fn parse_openai_response(provider: &str, data: &Value) -> Result<ProviderRes
     let mut tool_calls = Vec::new();
     if let Some(arr) = msg.get("tool_calls").and_then(Value::as_array) {
         for tc in arr {
-            let id = tc.get("id").and_then(Value::as_str).unwrap_or("call_0").to_string();
+            let id = tc
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("call_0")
+                .to_string();
             let name = tc
                 .get("function")
                 .and_then(|f| f.get("name"))
@@ -536,12 +541,10 @@ impl LlmProvider for AnthropicProvider {
             request = request.set(k, v);
         }
 
-        let resp = request
-            .send_json(body)
-            .map_err(|e| ProviderError::Http {
-                provider: self.id.clone(),
-                message: e.to_string(),
-            })?;
+        let resp = request.send_json(body).map_err(|e| ProviderError::Http {
+            provider: self.id.clone(),
+            message: e.to_string(),
+        })?;
         let is_sse = resp
             .header("Content-Type")
             .is_some_and(|ct| ct.contains("text/event-stream"));
@@ -592,10 +595,10 @@ pub fn read_anthropic_sse_stream<R: BufRead>(
         match v.get("type").and_then(Value::as_str) {
             Some("message_start") => {
                 if let Some(u) = v.get("message").and_then(|m| m.get("usage")) {
-                    prompt_tokens = u
-                        .get("input_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(prompt_tokens as u64) as usize;
+                    prompt_tokens =
+                        u.get("input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(prompt_tokens as u64) as usize;
                 }
             }
             Some("content_block_start") => {
@@ -641,16 +644,16 @@ pub fn read_anthropic_sse_stream<R: BufRead>(
             }
             Some("message_delta") => {
                 if let Some(err_obj) = v.get("error") {
-            return Err(ProviderError::Http {
-                provider: provider.to_string(),
-                message: err_obj.to_string(),
-            });
-        }
-        if let Some(u) = v.get("usage") {
-                    completion_tokens = u
-                        .get("output_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(completion_tokens as u64) as usize;
+                    return Err(ProviderError::Http {
+                        provider: provider.to_string(),
+                        message: err_obj.to_string(),
+                    });
+                }
+                if let Some(u) = v.get("usage") {
+                    completion_tokens =
+                        u.get("output_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(completion_tokens as u64) as usize;
                 }
             }
             Some("error") => {
@@ -703,8 +706,16 @@ pub fn parse_anthropic_response(
                 }
             }
             Some("tool_use") => {
-                let id = b.get("id").and_then(Value::as_str).unwrap_or("tool_0").to_string();
-                let name = b.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                let id = b
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool_0")
+                    .to_string();
+                let name = b
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 let arguments = b.get("input").cloned().unwrap_or_else(|| json!({}));
                 tool_calls.push(ToolCall {
                     id,

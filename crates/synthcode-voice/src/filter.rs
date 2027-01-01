@@ -57,10 +57,7 @@ pub fn normalize_for_speech(input: &str, verbosity: VoiceVerbosity) -> String {
         }
 
         // Collapse unified diff header / hunk lines (without dropping markdown `- ` bullets).
-        if trimmed.starts_with("@@")
-            || trimmed.starts_with("+++ ")
-            || trimmed.starts_with("--- ")
-        {
+        if trimmed.starts_with("@@") || trimmed.starts_with("+++ ") || trimmed.starts_with("--- ") {
             continue;
         }
 
@@ -99,7 +96,9 @@ fn clean_prose_line(line: &str) -> String {
             continue;
         }
         // Shorten deep filesystem paths to basename.
-        let unquoted = token.trim_matches('`').trim_matches(|c| matches!(c, ',' | '.' | ';' | ':'));
+        let unquoted = token
+            .trim_matches('`')
+            .trim_matches(|c| matches!(c, ',' | '.' | ';' | ':'));
         if unquoted.contains('/') && unquoted.len() > 24 && !unquoted.starts_with("a/") {
             if let Some(base) = unquoted.rsplit('/').next()
                 && !base.is_empty()
@@ -109,10 +108,7 @@ fn clean_prose_line(line: &str) -> String {
             }
         }
         // Lightly clean markdown emphasis and inline code backticks.
-        let stripped = token
-            .replace("**", "")
-            .replace('`', "")
-            .replace('*', "");
+        let stripped = token.replace("**", "").replace('`', "").replace('*', "");
         let spaced = if stripped.contains('_') && !stripped.contains(' ') {
             stripped.replace('_', " ")
         } else {
