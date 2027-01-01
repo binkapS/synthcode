@@ -5,8 +5,10 @@
 pub mod audio;
 pub mod cache;
 pub mod catalog;
+pub mod download;
 pub mod filter;
 pub mod llamacpp;
+pub mod worker;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -180,5 +182,41 @@ mod tests {
         ctrl.interrupt();
         assert!(ctrl.is_cancelled());
         assert!(ctrl.current_generation() > g1);
+    }
+
+    #[test]
+    fn hf_url_and_tts_worker_streaming() {
+        struct MockTts;
+        impl TtsEngine for MockTts {
+            fn synthesize_stream(
+                &self,
+                _text: &str,
+                _voice: &VoiceSpec,
+                cancel: &AtomicBool,
+                on_chunk: &mut dyn FnMut(PcmChunk) -> Result<(), VoiceError>,
+            ) -> Result<(), VoiceError> {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(VoiceError::Cancelled);
+                }
+                on_chunk(PcmChunk {
+                    seq: 0,
+                    sample_rate: PHONON_SAMPLE_RATE,
+                    samples: vec![120, -120],
+                })
+            }
+        }
+
+        let url = download::hf_resolve_url("gradium/phonon-voices", "Zoey.safetensors");
+        assert_eq!(
+            url,
+            "https://huggingface.co/gradium/phonon-voices/resolve/main/Zoey.safetensors"
+        );
+
+        let w = worker::TtsWorker::spawn(Box::new(MockTts), BargeInController::new());
+        w.speak("build ok", VoiceSpec::default());
+        assert!(matches!(w.events.recv().unwrap(), worker::WorkerEvent::Started { .. }));
+        assert!(matches!(w.events.recv().unwrap(), worker::WorkerEvent::Chunk { .. }));
+        assert!(matches!(w.events.recv().unwrap(), worker::WorkerEvent::Finished { .. }));
+        w.shutdown();
     }
 }

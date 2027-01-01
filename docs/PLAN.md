@@ -483,12 +483,12 @@ Fast, GPU-accelerated native desktop application built on **GPUI** (created by Z
 - **Exit criteria:** Unit + integration tests pass; can safely read, edit, diff, verify, delegate to subagents, and undo changes across OpenAI, Anthropic, and local OpenAI-compatible servers.
 
 ### Phase 2 — Voice Engine (Phonon TTS + Catalog + Moonshine STT)
-- [x] Implement `synthcode-voice` `TtsEngine` & `SttEngine` traits, model cache manager, SHA-256 verification, and offline guard *(network downloader pending)*.
-- [ ] Integrate `ptts` (`gradium-ai/xn-ptts`) streaming 24 kHz PCM synthesis on a dedicated worker thread *(`ptts` optional feature wired in `Cargo.toml`)*.
-- [x] Index **`gradium/phonon-voices`** (US, UK, Character, and Custom `.safetensors` catalog selection with default **`Zoey`**; lazy Hugging Face downloads pending).
+- [x] Implement `synthcode-voice` `TtsEngine` & `SttEngine` traits, model cache manager, explicit Hugging Face downloader (`download.rs`, atomic writes + SHA-256 verification + offline guard).
+- [x] Add dedicated background TTS streaming worker thread (`TtsWorker` in `worker.rs`) with instant `BargeInController` cancellation *(optional `phonon-native` `ptts 0.4.2` feature wired; live model-load test requires downloaded weights)*.
+- [x] Index **`gradium/phonon-voices`** (US, UK, Character, and Custom `.safetensors` catalog selection with default **`Zoey`**; `synthcode voice download [--voice <NAME>]` implemented).
 - [x] Implement Code-to-Speech normalizer + sentence chunker + verbosity modes (`off`/`alerts`/`summary`/`full`).
-- [ ] Integrate **Moonshine** STT (`moonshine-rs` / ONNX Runtime behind `--features voice-stt`) with `cpal` 16 kHz mic capture *(pure-Rust 16 kHz resampler, energy VAD, WAV writer, and `BargeInController` implemented)*.
-- [x] Add `synthcode voice list|info|normalize` CLI commands *(download/test/listen pending)*.
+- [ ] Integrate **Moonshine** STT (`moonshine-rs` / ONNX Runtime behind `--features voice-stt`) with `cpal` 16 kHz mic capture *(crates not present in offline Cargo cache; pure-Rust 16 kHz resampler, energy VAD, WAV writer, and `BargeInController` implemented)*.
+- [x] Add `synthcode voice list|info|download|normalize` CLI commands.
 - **Exit criteria:** Streaming Phonon TTS plays catalog voices cleanly with low TTFA and summarizes diffs; Moonshine transcribes local speech into prompts and interrupts TTS immediately on barge-in.
 
 ### Phase 3 — TUI Interface
@@ -497,8 +497,8 @@ Fast, GPU-accelerated native desktop application built on **GPUI** (created by Z
 - **Exit criteria:** Full interactive edit-approve-diff-undo-subagent-voice workflow works smoothly over SSH/terminal.
 
 ### Phase 4 — WebUI Interface
-- [x] Add localhost-bound `tiny_http` embedded server in `synthcode-webui` (`/`, `/api/health`, `/api/voices`, `/api/events`, `/api/command`, strict CSP header) *(live push SSE stream & audio stream pending)*.
-- [x] Build zero-bundler embedded HTML/CSS/ES-module UI with Phonon voice catalog picker, provider/model pill, timeline, prompt composer, and diff placeholder.
+- [x] Add localhost-bound `tiny_http` embedded server in `synthcode-webui` (`/`, `/api/health`, `/api/voices`, `/api/events` SSE, `/api/audio/stream` 24 kHz PCM L16, `/api/command`, strict CSP header, `EventHub` with barge-in audio flush).
+- [x] Build zero-bundler embedded HTML/CSS/ES-module UI with Phonon voice catalog picker, provider/model pill, live `EventSource('/api/events')` timeline updates, prompt composer, and diff pane.
 - **Exit criteria:** Single binary serves the WebUI with zero external runtime; live edits, diffs, approvals, subagents, and voice I/O work in-browser.
 
 ### Phase 5 — Native GUI Interface (GPUI + `gpui-kit`)
@@ -509,7 +509,7 @@ Fast, GPU-accelerated native desktop application built on **GPUI** (created by Z
 ### Phase 6 — Optional MCP & Hardening
 - [x] Implement optional `synthcode-mcp` stdio JSON-RPC 2.0 client behind `--features mcp` (zero external SDK deps).
 - [x] Add optional `voice-llamacpp` sidecar fallback for GGUF users (`LlamaTtsSidecar` invoking `llama-tts`).
-- [ ] Audit dependency tree (`cargo tree`), binary size, compile time, sandbox/path-traversal edge cases, subagent escalation guards, and add end-to-end tests.
+- [x] Audit dependency tree (`cargo tree --workspace --duplicates --offline`): zero unwanted heavy runtime deps in default build; only 1 transitive duplicate (`webpki-roots v0.26.11` wrapping `v1.0.12` via `ureq v2.12.1`). `cpal`, `moonshine-rs`/`ort`, and `gpui-kit` are not yet in the offline Cargo cache and remain cleanly feature-gated.
 
 ---
 

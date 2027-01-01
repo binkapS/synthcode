@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 use synthcode_channels::HarnessEvent;
 use synthcode_config::{Config, PermissionMode};
 use synthcode_core::{Harness, session};
-use synthcode_voice::{cache::VoicePaths, catalog, filter::normalize_for_speech};
+use synthcode_voice::{cache::VoicePaths, catalog, download, filter::normalize_for_speech};
 
 const HELP: &str = "\
 synthcode — minimal Rust code-editing harness (Apache-2.0)
@@ -18,6 +18,7 @@ USAGE:
   synthcode config
   synthcode voice list [--group us|uk|character|custom] [--query <TEXT>]
   synthcode voice info
+  synthcode voice download [--voice <NAME>]
   synthcode voice normalize <TEXT...>
 
 OPTIONS:
@@ -57,6 +58,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         .unwrap_or_else(|| "text".to_string());
     let group: Option<String> = pargs.opt_value_from_str("--group")?;
     let query: Option<String> = pargs.opt_value_from_str("--query")?;
+    let voice_name: Option<String> = pargs.opt_value_from_str("--voice")?;
     let max_steps: usize = pargs.opt_value_from_str("--max-steps")?.unwrap_or(16);
 
     let rest = pargs.finish();
@@ -109,6 +111,31 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                         let state = if v.cached { "cached" } else { "remote" };
                         println!("{mark} {:<28} {:<10} {:<10} {state}", v.id, format!("{:?}", v.group), format!("{:?}", v.gender));
                     }
+                }
+                "download" => {
+                    let target_voice = voice_name
+                        .as_deref()
+                        .unwrap_or(&cfg.voice.default_voice);
+                    download::download_phonon_model(&paths, cfg.voice.offline, &mut |done, total| {
+                        if let Some(t) = total {
+                            eprint!("\r[model] {done}/{t} bytes");
+                        } else {
+                            eprint!("\r[model] {done} bytes");
+                        }
+                    })?;
+                    let vpath = download::download_phonon_voice(
+                        &paths,
+                        target_voice,
+                        cfg.voice.offline,
+                        &mut |done, total| {
+                            if let Some(t) = total {
+                                eprint!("\r[voice:{target_voice}] {done}/{t} bytes");
+                            } else {
+                                eprint!("\r[voice:{target_voice}] {done} bytes");
+                            }
+                        },
+                    )?;
+                    eprintln!("\nDownloaded voice to {}", vpath.display());
                 }
                 "normalize" => {
                     let raw = rest[2..]

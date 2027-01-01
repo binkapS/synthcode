@@ -3165,6 +3165,7 @@ dependencies = [
  "sha2",
  "synthcode-config",
  "thiserror 2.0.28",
+ "ureq",
 ]
 
 [[package]]
