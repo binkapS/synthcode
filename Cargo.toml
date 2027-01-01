@@ -55,8 +55,10 @@ tui = ["dep:synthcode-tui", "synthcode-cli/tui"]
 webui = ["dep:synthcode-webui", "synthcode-cli/webui"]
 gui = ["dep:synthcode-gui", "synthcode-cli/gui"]
 voice = ["dep:synthcode-voice", "synthcode-cli/phonon-native"]
-mcp = ["dep:synthcode-mcp"]
-full = ["tui", "webui", "gui", "voice", "mcp"]
+voice-stt = ["dep:synthcode-voice", "synthcode-cli/moonshine-rs"]
+audio-io = ["dep:synthcode-voice", "synthcode-cli/cpal"]
+mcp = ["dep:synthcode-mcp", "synthcode-cli/mcp"]
+full = ["tui", "webui", "gui", "voice", "voice-stt", "audio-io", "mcp"]
 
 [dependencies]
 synthcode-cli = { workspace = true }

@@ -15,6 +15,7 @@ USAGE:
   synthcode [OPTIONS] [PROMPT...]
   synthcode sessions
   synthcode resume <SESSION_ID>
+  synthcode undo
   synthcode tui
   synthcode gui
   synthcode serve [--bind 127.0.0.1:7878]
@@ -109,7 +110,15 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 );
                 state.mode = cfg.permission_mode;
                 state.active_voice = cfg.voice.default_voice.clone();
-                let (fe, _core) = synthcode_channels::in_proc_channel();
+                let (fe, core) = synthcode_channels::in_proc_channel();
+                spawn_harness_worker(
+                    cfg,
+                    workspace,
+                    provider,
+                    model,
+                    max_steps,
+                    core,
+                )?;
                 synthcode_tui::terminal_ui::run_interactive(&mut state, &fe)?;
                 return Ok(0);
             }
@@ -131,7 +140,16 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 state.mode = cfg.permission_mode;
                 state.active_voice = cfg.voice.default_voice.clone();
                 state.stt_model = cfg.voice.stt_model.clone();
-                synthcode_gui::gpui_app::launch_workbench(state);
+                let (fe, core) = synthcode_channels::in_proc_channel();
+                spawn_harness_worker(
+                    cfg,
+                    workspace,
+                    provider,
+                    model,
+                    max_steps,
+                    core,
+                )?;
+                synthcode_gui::gpui_app::launch_workbench(state, Some(fe));
                 return Ok(0);
             }
             #[cfg(not(feature = "gui"))]
@@ -167,6 +185,9 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                             return;
                         };
                         let cancel = AtomicBool::new(false);
+                        let pending_approval: std::sync::Arc<
+                            std::sync::Mutex<Option<(String, synthcode_channels::ApprovalDecision)>>,
+                        > = std::sync::Arc::new(std::sync::Mutex::new(None));
                         loop {
                             let next = worker_queue.lock().expect("cmd queue").drain(..).collect::<Vec<_>>();
                             if next.is_empty() {
@@ -177,16 +198,81 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                                 match cmd {
                                     synthcode_channels::HarnessCommand::SubmitPrompt { text, .. } => {
                                         cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+                                        let q_ref = std::sync::Arc::clone(&worker_queue);
+                                        let appr_ref = std::sync::Arc::clone(&pending_approval);
                                         harness.run_turn(
                                             &text,
                                             &cancel,
                                             max_steps,
                                             &mut |evt| worker_hub.push_event(evt),
-                                            &mut |_, _, _| false,
+                                            &mut |call_id, _tool, _preview| {
+                                                // Wait up to 60s for WebUI Allow/Deny command.
+                                                for _ in 0..1200 {
+                                                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                                        return false;
+                                                    }
+                                                    let mut q = q_ref.lock().expect("cmd queue");
+                                                    if let Some(pos) = q.iter().position(|c| matches!(c, synthcode_channels::HarnessCommand::ApproveToolCall { call_id: cid, .. } if cid == call_id)) {
+                                                        if let synthcode_channels::HarnessCommand::ApproveToolCall { decision, .. } = q.remove(pos) {
+                                                            let allowed = !matches!(decision, synthcode_channels::ApprovalDecision::Deny { .. });
+                                                            *appr_ref.lock().expect("approval") = Some((call_id.to_string(), decision));
+                                                            return allowed;
+                                                        }
+                                                    }
+                                                    drop(q);
+                                                    std::thread::sleep(std::time::Duration::from_millis(50));
+                                                }
+                                                false
+                                            },
                                         );
                                     }
                                     synthcode_channels::HarnessCommand::CancelTurn => {
                                         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    synthcode_channels::HarnessCommand::Undo { .. } => {
+                                        match harness.tool_ctx.snapshots.undo_last() {
+                                            Ok(path) => worker_hub.push_event(HarnessEvent::Error {
+                                                code: "undo_ok".to_string(),
+                                                message: format!("Reverted {}", path.display()),
+                                                recoverable: true,
+                                            }),
+                                            Err(e) => worker_hub.push_event(HarnessEvent::Error {
+                                                code: "undo_err".to_string(),
+                                                message: e.to_string(),
+                                                recoverable: true,
+                                            }),
+                                        }
+                                    }
+                                    synthcode_channels::HarnessCommand::SetMode { mode } => {
+                                        harness.mode = match mode {
+                                            synthcode_channels::Mode::ReadOnly => PermissionMode::ReadOnly,
+                                            synthcode_channels::Mode::Ask => PermissionMode::Ask,
+                                            synthcode_channels::Mode::AutoEdit => PermissionMode::AutoEdit,
+                                            synthcode_channels::Mode::Trusted => PermissionMode::Trusted,
+                                        };
+                                    }
+                                    synthcode_channels::HarnessCommand::SetProvider { provider_id, model } => {
+                                        if let Err(e) = harness.set_provider(&provider_id, model.as_deref()) {
+                                            worker_hub.push_event(HarnessEvent::Error {
+                                                code: "provider_err".to_string(),
+                                                message: e.to_string(),
+                                                recoverable: true,
+                                            });
+                                        }
+                                    }
+                                    synthcode_channels::HarnessCommand::StopSubagent { subagent_id } => {
+                                        if let Ok(rec) = harness.subagents.stop(&harness.workspace_root, &subagent_id) {
+                                            worker_hub.push_event(HarnessEvent::SubagentEvent {
+                                                subagent_id: rec.id,
+                                                role: rec.role,
+                                                status: "stopped".to_string(),
+                                                summary: rec.summary,
+                                                touched_files: rec.touched_files,
+                                            });
+                                        }
+                                    }
+                                    synthcode_channels::HarnessCommand::NewSession => {
+                                        harness.session_id = session::new_session_id();
                                     }
                                     synthcode_channels::HarnessCommand::SelectVoice { voice_id } => {
                                         worker_hub.push_event(HarnessEvent::VoiceState {
@@ -326,28 +412,50 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                     }
                 }
                 "listen" => {
-                    #[cfg(feature = "cpal")]
+                    #[cfg(all(feature = "cpal", feature = "moonshine-rs"))]
                     {
+                        use synthcode_voice::{MOONSHINE_SAMPLE_RATE, SttEngine, audio::resample_mono_f32};
                         let (out_dev, in_dev) = synthcode_voice::audio_io::describe_default_devices()?;
                         println!("output_device: {out_dev}");
-                        println!(
-                            "input_device: {}",
-                            in_dev.as_deref().unwrap_or("(none)")
-                        );
-                    }
-                    #[cfg(feature = "moonshine-rs")]
-                    {
+                        println!("input_device: {}", in_dev.as_deref().unwrap_or("(none)"));
                         let model_dir = paths.moonshine_preset_dir(&cfg.voice.stt_model);
-                        let _engine = synthcode_voice::moonshine::MoonshineSttEngine::load(
+                        let engine = synthcode_voice::moonshine::MoonshineSttEngine::load(
                             &model_dir,
                             &cfg.voice.stt_model,
                         )?;
-                        println!("Loaded Moonshine ({}) from {}", cfg.voice.stt_model, model_dir.display());
+                        let cancel = AtomicBool::new(false);
+                        eprintln!("Recording 5 seconds of audio...");
+                        let (raw_pcm, hw_rate) = synthcode_voice::audio_io::record_mono_f32(
+                            std::time::Duration::from_secs(5),
+                            &cancel,
+                        )?;
+                        let pcm16k = resample_mono_f32(&raw_pcm, hw_rate, MOONSHINE_SAMPLE_RATE);
+                        let text = engine.transcribe_pcm16k(&pcm16k, &cancel)?;
+                        println!("{text}");
+                        return Ok(0);
                     }
-                    #[cfg(not(any(feature = "cpal", feature = "moonshine-rs")))]
+                    #[cfg(not(all(feature = "cpal", feature = "moonshine-rs")))]
                     {
-                        eprintln!("voice listen requires features 'moonshine-rs' and/or 'cpal' (Linux needs libasound2-dev for cpal).");
-                        return Ok(1);
+                        #[cfg(feature = "cpal")]
+                        {
+                            let (out_dev, in_dev) = synthcode_voice::audio_io::describe_default_devices()?;
+                            println!("output_device: {out_dev}");
+                            println!("input_device: {}", in_dev.as_deref().unwrap_or("(none)"));
+                        }
+                        #[cfg(feature = "moonshine-rs")]
+                        {
+                            let model_dir = paths.moonshine_preset_dir(&cfg.voice.stt_model);
+                            let _engine = synthcode_voice::moonshine::MoonshineSttEngine::load(
+                                &model_dir,
+                                &cfg.voice.stt_model,
+                            )?;
+                            println!("Loaded Moonshine ({}) from {}", cfg.voice.stt_model, model_dir.display());
+                        }
+                        #[cfg(not(any(feature = "cpal", feature = "moonshine-rs")))]
+                        {
+                            eprintln!("voice listen requires features 'voice-stt' and 'audio-io' (Linux needs libasound2-dev for cpal).");
+                            return Ok(1);
+                        }
                     }
                 }
                 "normalize" => {
@@ -372,6 +480,10 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                     );
                 }
             }
+            return Ok(0);
+        }
+        "undo" => {
+            println!("Session snapshots are in-memory per interactive turn; use 'git diff' or 'git checkout -- <file>' outside an active session, or Ctrl+U / Undo button inside TUI, WebUI, or GUI.");
             return Ok(0);
         }
         "resume" => {
@@ -473,4 +585,125 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     );
 
     Ok(0)
+}
+
+#[cfg(any(feature = "tui", feature = "gui"))]
+fn spawn_harness_worker(
+    cfg: Config,
+    workspace: PathBuf,
+    provider: Option<String>,
+    model: Option<String>,
+    max_steps: usize,
+    core: synthcode_channels::CoreHandle,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("synthcode-core-worker".to_string())
+        .spawn(move || {
+            let mut harness = match Harness::new(
+                cfg,
+                workspace,
+                provider.as_deref(),
+                model.as_deref(),
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = core.event_tx.send(HarnessEvent::Error {
+                        code: "init_error".to_string(),
+                        message: e.to_string(),
+                        recoverable: false,
+                    });
+                    return;
+                }
+            };
+            let cancel = AtomicBool::new(false);
+            while let Ok(cmd) = core.cmd_rx.recv() {
+                match cmd {
+                    synthcode_channels::HarnessCommand::SubmitPrompt { text, .. } => {
+                        cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+                        let tx = core.event_tx.clone();
+                        harness.run_turn(
+                            &text,
+                            &cancel,
+                            max_steps,
+                            &mut |evt| {
+                                let _ = tx.send(evt);
+                            },
+                            &mut |call_id, _tool, _preview| {
+                                // Wait for Allow/Deny response from frontend.
+                                while let Ok(reply) = core.cmd_rx.recv() {
+                                    match reply {
+                                        synthcode_channels::HarnessCommand::ApproveToolCall {
+                                            call_id: cid,
+                                            decision,
+                                        } if cid == call_id => {
+                                            return !matches!(
+                                                decision,
+                                                synthcode_channels::ApprovalDecision::Deny { .. }
+                                            );
+                                        }
+                                        synthcode_channels::HarnessCommand::CancelTurn => {
+                                            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            return false;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                false
+                            },
+                        );
+                    }
+                    synthcode_channels::HarnessCommand::CancelTurn => {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    synthcode_channels::HarnessCommand::Undo { .. } => {
+                        let msg = match harness.tool_ctx.snapshots.undo_last() {
+                            Ok(p) => format!("Reverted {}", p.display()),
+                            Err(e) => format!("undo failed: {e}"),
+                        };
+                        let _ = core.event_tx.send(HarnessEvent::Error {
+                            code: "undo".to_string(),
+                            message: msg,
+                            recoverable: true,
+                        });
+                    }
+                    synthcode_channels::HarnessCommand::SetMode { mode } => {
+                        harness.mode = match mode {
+                            synthcode_channels::Mode::ReadOnly => PermissionMode::ReadOnly,
+                            synthcode_channels::Mode::Ask => PermissionMode::Ask,
+                            synthcode_channels::Mode::AutoEdit => PermissionMode::AutoEdit,
+                            synthcode_channels::Mode::Trusted => PermissionMode::Trusted,
+                        };
+                    }
+                    synthcode_channels::HarnessCommand::SetProvider { provider_id, model } => {
+                        if let Err(e) = harness.set_provider(&provider_id, model.as_deref()) {
+                            let _ = core.event_tx.send(HarnessEvent::Error {
+                                code: "provider_err".to_string(),
+                                message: e.to_string(),
+                                recoverable: true,
+                            });
+                        }
+                    }
+                    synthcode_channels::HarnessCommand::StopSubagent { subagent_id } => {
+                        if let Ok(rec) = harness.subagents.stop(&harness.workspace_root, &subagent_id) {
+                            let _ = core.event_tx.send(HarnessEvent::SubagentEvent {
+                                subagent_id: rec.id,
+                                role: rec.role,
+                                status: "stopped".to_string(),
+                                summary: rec.summary,
+                                touched_files: rec.touched_files,
+                            });
+                        }
+                    }
+                    synthcode_channels::HarnessCommand::SelectVoice { voice_id } => {
+                        let _ = core.event_tx.send(HarnessEvent::VoiceState {
+                            status: synthcode_channels::VoiceStatus::Idle,
+                            voice_id: Some(voice_id),
+                            progress: None,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        })?;
+    Ok(())
 }

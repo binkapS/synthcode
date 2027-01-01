@@ -12,8 +12,10 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 use subagents::SubagentManager;
 use synthcode_channels::{HarnessEvent, TurnStats};
-use synthcode_config::{Config, PermissionMode};
-use synthcode_tools::{ToolContext, execute_tool, is_mutating_tool, tool_schemas};
+use synthcode_config::{Config, PermissionMode, redact_secrets};
+#[cfg(feature = "mcp")]
+use synthcode_tools::ToolSchema;
+use synthcode_tools::{ToolContext, execute_tool, is_mutating_tool, run_command_with_cancel, tool_schemas};
 
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are synthcode, a minimal, precise code-editing assistant. \
@@ -31,6 +33,10 @@ pub struct Harness {
     provider: Box<dyn LlmProvider>,
     turn_counter: u64,
     depth: usize,
+    #[cfg(feature = "mcp")]
+    mcp_clients: Vec<(String, synthcode_mcp::McpClient)>,
+    #[cfg(feature = "mcp")]
+    mcp_tools: Vec<(String, String, ToolSchema)>,
 }
 
 impl Harness {
@@ -46,6 +52,10 @@ impl Harness {
         let mut tool_ctx = ToolContext::new(workspace_root.clone(), "main");
         tool_ctx.max_read_bytes = config.safety.max_file_read_bytes;
         tool_ctx.max_command_bytes = config.safety.max_command_output_bytes;
+        tool_ctx.command_timeout_secs = config.safety.command_timeout_secs;
+
+        #[cfg(feature = "mcp")]
+        let (mcp_clients, mcp_tools) = Self::init_mcp_servers(&config);
 
         Ok(Self {
             subagents: SubagentManager::new(config.subagents.clone()),
@@ -58,7 +68,69 @@ impl Harness {
             provider,
             turn_counter: 0,
             depth: 0,
+            #[cfg(feature = "mcp")]
+            mcp_clients,
+            #[cfg(feature = "mcp")]
+            mcp_tools,
         })
+    }
+
+    #[cfg(feature = "mcp")]
+    fn init_mcp_servers(
+        config: &Config,
+    ) -> (
+        Vec<(String, synthcode_mcp::McpClient)>,
+        Vec<(String, String, ToolSchema)>,
+    ) {
+        let mut clients = Vec::new();
+        let mut tools = Vec::new();
+        for (server_name, srv) in &config.mcp_servers {
+            let args: Vec<&str> = srv.args.iter().map(String::as_str).collect();
+            let Ok(mut client) = synthcode_mcp::McpClient::spawn(&srv.command, &args) else {
+                continue;
+            };
+            if let Ok(list) = client.list_tools() {
+                for t in list {
+                    let namespaced = format!("mcp__{server_name}__{}", t.name);
+                    tools.push((
+                        server_name.clone(),
+                        t.name,
+                        ToolSchema {
+                            name: namespaced,
+                            description: t.description,
+                            parameters: t.input_schema,
+                        },
+                    ));
+                }
+            }
+            clients.push((server_name.clone(), client));
+        }
+        (clients, tools)
+    }
+
+    /// Approximate token count (chars / 4) and elide oldest non-system messages when exceeding budget.
+    pub fn compact_messages_if_needed(&mut self) {
+        let max_chars = 120_000usize;
+        let total_chars: usize = self.messages.iter().map(|m| m.content.len()).sum();
+        if total_chars <= max_chars || self.messages.len() <= 4 {
+            return;
+        }
+        // Keep system prompt at index 0 and the most recent 6 messages.
+        let keep_tail = 6usize.min(self.messages.len() - 1);
+        let drop_end = self.messages.len() - keep_tail;
+        if drop_end > 1 {
+            self.messages.drain(1..drop_end);
+        }
+    }
+
+    pub fn set_provider(
+        &mut self,
+        provider_id: &str,
+        model_override: Option<&str>,
+    ) -> Result<(), synthcode_config::ConfigError> {
+        let resolved = self.config.resolve_provider(Some(provider_id), model_override)?;
+        self.provider = build_provider(&resolved);
+        Ok(())
     }
 
     pub fn provider_info(&self) -> (&str, &str) {
@@ -84,9 +156,15 @@ impl Harness {
         let _ = session::append_entry(&self.session_id, "user", prompt);
         self.messages.push(ChatMessage::user(prompt));
 
-        let schemas = tool_schemas(self.depth < self.config.subagents.max_depth);
+        #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
+        let mut schemas = tool_schemas(self.depth < self.config.subagents.max_depth);
+        #[cfg(feature = "mcp")]
+        for (_, _, schema) in &self.mcp_tools {
+            schemas.push(schema.clone());
+        }
 
         for _ in 0..max_steps {
+            self.compact_messages_if_needed();
             let req = ChatRequest {
                 messages: self.messages.clone(),
                 tools: schemas.clone(),
@@ -168,7 +246,7 @@ impl Harness {
             }
             "stop_subagent" => {
                 let id = args.get("subagent_id").and_then(Value::as_str).unwrap_or("");
-                return match self.subagents.stop(id) {
+                return match self.subagents.stop(&self.workspace_root, id) {
                     Ok(rec) => {
                         on_event(HarnessEvent::SubagentEvent {
                             subagent_id: rec.id.clone(),
@@ -184,17 +262,55 @@ impl Harness {
             }
             "send_to_subagent" => {
                 let id = args.get("subagent_id").and_then(Value::as_str).unwrap_or("");
-                return match self.subagents.get(id) {
-                    Some(rec) => json!({
-                        "subagent_id": rec.id,
-                        "status": rec.status,
-                        "note": "follow-up queued"
+                let message = args
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                return match self.subagents.send_follow_up(id, message) {
+                    Ok(()) => json!({
+                        "subagent_id": id,
+                        "status": "delivered"
                     })
                     .to_string(),
-                    None => format!("error: unknown subagent '{id}'"),
+                    Err(e) => format!("error: {e}"),
                 };
             }
             _ => {}
+        }
+
+        // Dispatch MCP tools if enabled
+        #[cfg(feature = "mcp")]
+        if let Some((srv_name, orig_name, _)) = self
+            .mcp_tools
+            .iter()
+            .find(|(_, _, s)| s.name == name)
+            .cloned()
+        {
+            if let Some((_, client)) = self.mcp_clients.iter_mut().find(|(n, _)| *n == srv_name) {
+                return match client.call_tool(&orig_name, args.clone()) {
+                    Ok(val) => {
+                        let text = redact_secrets(&val.to_string());
+                        on_event(HarnessEvent::ToolCompleted {
+                            call_id: call_id.to_string(),
+                            ok: true,
+                            output_summary: text.chars().take(200).collect(),
+                            changed_files: Vec::new(),
+                        });
+                        text
+                    }
+                    Err(e) => {
+                        let msg = redact_secrets(&format!("error: {e}"));
+                        on_event(HarnessEvent::ToolCompleted {
+                            call_id: call_id.to_string(),
+                            ok: false,
+                            output_summary: msg.clone(),
+                            changed_files: Vec::new(),
+                        });
+                        msg
+                    }
+                };
+            }
         }
 
         // Permission check for mutating tools
@@ -230,7 +346,14 @@ impl Harness {
             }
         }
 
-        match execute_tool(&mut self.tool_ctx, name, args) {
+        let tool_result = if name == "run_command" {
+            let cancel = AtomicBool::new(false);
+            run_command_with_cancel(&self.tool_ctx, args, &cancel)
+        } else {
+            execute_tool(&mut self.tool_ctx, name, args)
+        };
+
+        match tool_result {
             Ok(out) => {
                 if let Some(diff) = &out.diff
                     && let Some(path) = out.changed_files.first()
@@ -240,16 +363,17 @@ impl Harness {
                         unified_diff: diff.clone(),
                     });
                 }
+                let safe_text = redact_secrets(&out.text);
                 on_event(HarnessEvent::ToolCompleted {
                     call_id: call_id.to_string(),
                     ok: out.ok,
-                    output_summary: out.text.chars().take(200).collect(),
+                    output_summary: safe_text.chars().take(200).collect(),
                     changed_files: out.changed_files,
                 });
-                out.text
+                safe_text
             }
             Err(e) => {
-                let msg = format!("error: {e}");
+                let msg = redact_secrets(&format!("error: {e}"));
                 on_event(HarnessEvent::ToolCompleted {
                     call_id: call_id.to_string(),
                     ok: false,
@@ -283,6 +407,9 @@ impl Harness {
         };
         let opt_in_worktree = args.get("worktree").and_then(Value::as_bool);
 
+        let provider_override = args.get("provider").and_then(Value::as_str).map(ToOwned::to_owned);
+        let model_override = args.get("model").and_then(Value::as_str).map(ToOwned::to_owned);
+
         match self.subagents.register(
             &self.workspace_root,
             role,
@@ -292,12 +419,62 @@ impl Harness {
             self.depth,
             opt_in_worktree,
         ) {
-            Ok((rec, _cancel)) => {
+            Ok((rec, cancel)) => {
+                let (inbox_tx, inbox_rx) = std::sync::mpsc::channel::<String>();
+                self.subagents.attach_inbox(&rec.id, inbox_tx);
+
+                let child_ws = rec
+                    .worktree_path
+                    .clone()
+                    .unwrap_or_else(|| self.workspace_root.clone());
+                let mut child_cfg = self.config.clone();
+                child_cfg.permission_mode = rec.mode;
+                let child_depth = rec.depth;
+                let child_id = rec.id.clone();
+                let child_prompt = rec.prompt.clone();
+                let child_role = rec.role.clone();
+                let shared_locks = self.tool_ctx.locks.clone();
+
+                let _ = std::thread::Builder::new()
+                    .name(format!("synthcode-{child_id}"))
+                    .spawn(move || {
+                        if let Ok(mut child) = Harness::new(
+                            child_cfg,
+                            child_ws,
+                            provider_override.as_deref(),
+                            model_override.as_deref(),
+                        ) {
+                            child.depth = child_depth;
+                            child.tool_ctx.owner_id = child_id.clone();
+                            child.tool_ctx.locks = shared_locks.clone();
+                            let _ = child.run_turn(
+                                &child_prompt,
+                                &cancel,
+                                8,
+                                &mut |_| {},
+                                &mut |_, _, _| false,
+                            );
+                            while let Ok(follow_up) = inbox_rx.recv() {
+                                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                    break;
+                                }
+                                let _ = child.run_turn(
+                                    &follow_up,
+                                    &cancel,
+                                    8,
+                                    &mut |_| {},
+                                    &mut |_, _, _| false,
+                                );
+                            }
+                            shared_locks.release_owner(&child_id);
+                        }
+                    });
+
                 on_event(HarnessEvent::SubagentEvent {
                     subagent_id: rec.id.clone(),
-                    role: rec.role.clone(),
+                    role: child_role,
                     status: "running".to_string(),
-                    summary: "subagent registered".to_string(),
+                    summary: "subagent worker started".to_string(),
                     touched_files: Vec::new(),
                 });
                 serde_json::to_string_pretty(&rec).unwrap_or_else(|_| rec.id)

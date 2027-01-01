@@ -78,6 +78,14 @@ pub struct Config {
     pub voice: VoiceConfig,
     pub subagents: SubagentConfig,
     pub safety: SafetyConfig,
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 impl Default for Config {
@@ -88,6 +96,7 @@ impl Default for Config {
             voice: VoiceConfig::default(),
             subagents: SubagentConfig::default(),
             safety: SafetyConfig::default(),
+            mcp_servers: BTreeMap::new(),
         }
     }
 }
@@ -401,6 +410,16 @@ fn merge_toml(base: &mut toml::Value, overlay: toml::Value) {
     }
 }
 
+/// Redacts common secret values from text before sending to LLMs, logs, or voice output.
+pub fn redact_secrets(input: &str) -> String {
+    let mut out = input.to_string();
+    for (k, v) in env::vars() {
+        if is_secret_env_name(&k) && v.len() >= 8 {
+            out = out.replace(&v, "[REDACTED]");
+        }
+    }
+    out
+}
 /// Returns true if an environment variable name likely holds a secret.
 pub fn is_secret_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();

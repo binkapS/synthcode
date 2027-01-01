@@ -98,12 +98,30 @@ pub fn builtin_voices() -> Vec<VoiceEntry> {
 }
 
 /// Returns built-in catalog merged with any custom `.safetensors` files in `voices_dir`,
-/// marking entries whose files exist locally as `cached = true`.
+/// marking entries whose files exist locally as `cached = true` (resolving hashed filenames
+/// via `voices.jsonl` when present).
 pub fn list_catalog(voices_dir: &Path) -> Vec<VoiceEntry> {
+    let manifest_jsonl = fs::read_to_string(voices_dir.join("voices.jsonl")).ok();
+    let mut known_files = std::collections::HashSet::new();
     let mut entries = builtin_voices();
+
     for entry in &mut entries {
+        if let Some(jsonl) = &manifest_jsonl
+            && let Some(m) = crate::download::resolve_voice_in_manifest(jsonl, &entry.id)
+            && let Some(local_name) = Path::new(&m.filename).file_name().and_then(|s| s.to_str())
+        {
+            entry.safetensors_file = Some(local_name.to_string());
+            entry.cached = voices_dir.join(local_name).exists();
+            if entry.cached {
+                known_files.insert(local_name.to_string());
+            }
+            continue;
+        }
         if let Some(fname) = &entry.safetensors_file {
             entry.cached = voices_dir.join(fname).exists();
+            if entry.cached {
+                known_files.insert(fname.clone());
+            }
         }
     }
 
@@ -111,6 +129,12 @@ pub fn list_catalog(voices_dir: &Path) -> Vec<VoiceEntry> {
         for item in rd.flatten() {
             let path = item.path();
             if path.extension().and_then(|s| s.to_str()) != Some("safetensors") {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if known_files.contains(fname) {
                 continue;
             }
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -125,7 +149,7 @@ pub fn list_catalog(voices_dir: &Path) -> Vec<VoiceEntry> {
                 group: VoiceGroup::Custom,
                 gender: VoiceGender::Unspecified,
                 cached: true,
-                safetensors_file: path.file_name().and_then(|s| s.to_str()).map(ToOwned::to_owned),
+                safetensors_file: Some(fname.to_string()),
             });
         }
     }

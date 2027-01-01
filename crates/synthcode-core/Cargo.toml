@@ -4,10 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+mcp = ["dep:synthcode-mcp"]
+
 [dependencies]
 synthcode-config = { workspace = true }
 synthcode-channels = { workspace = true }
 synthcode-tools = { workspace = true }
+synthcode-mcp = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

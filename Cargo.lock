@@ -7869,7 +7869,9 @@ dependencies = [
  "synthcode-channels",
  "synthcode-config",
  "synthcode-core",
+ "synthcode-gui",
  "synthcode-tools",
+ "synthcode-tui",
  "synthcode-voice",
  "synthcode-webui",
 ]
@@ -7891,6 +7893,7 @@ dependencies = [
  "serde_json",
  "synthcode-channels",
  "synthcode-config",
+ "synthcode-mcp",
  "synthcode-tools",
  "thiserror 2.0.28",
  "ureq 2.12.1",

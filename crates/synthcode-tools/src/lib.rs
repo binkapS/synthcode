@@ -79,6 +79,7 @@ pub struct ToolContext {
     pub turn_id: u64,
     pub max_read_bytes: usize,
     pub max_command_bytes: usize,
+    pub command_timeout_secs: u64,
     pub snapshots: SnapshotStore,
     pub locks: FileLockTable,
 }
@@ -91,6 +92,7 @@ impl ToolContext {
             turn_id: 1,
             max_read_bytes: 128 * 1024,
             max_command_bytes: 64 * 1024,
+            command_timeout_secs: 120,
             snapshots: SnapshotStore::default(),
             locks: FileLockTable::default(),
         }
@@ -116,15 +118,26 @@ pub fn tool_schemas(include_subagents: bool) -> Vec<ToolSchema> {
         },
         ToolSchema {
             name: "edit_file".into(),
-            description: "Replace an exact unique string in a file with atomic write & undo snapshot.".into(),
+            description: "Replace exact unique string(s) in a file atomically with undo snapshot. Supports either {target, replacement} or edits: [{target, replacement}].".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "target": { "type": "string" },
-                    "replacement": { "type": "string" }
+                    "replacement": { "type": "string" },
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "target": { "type": "string" },
+                                "replacement": { "type": "string" }
+                            },
+                            "required": ["target", "replacement"]
+                        }
+                    }
                 },
-                "required": ["path", "target", "replacement"]
+                "required": ["path"]
             }),
         },
         ToolSchema {
@@ -329,31 +342,53 @@ fn read_file(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
 
 fn edit_file(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
     let raw_path = req_str(args, "path")?;
-    let target = req_str(args, "target")?;
-    let replacement = req_str(args, "replacement")?;
     let path = resolve_confined(&ctx.workspace_root, raw_path)?;
+
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    if let Some(arr) = args.get("edits").and_then(Value::as_array) {
+        for item in arr {
+            let t = item
+                .get("target")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ToolError::InvalidArgs("edit item missing 'target'".into()))?;
+            let r = item
+                .get("replacement")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ToolError::InvalidArgs("edit item missing 'replacement'".into()))?;
+            pairs.push((t, r));
+        }
+        if pairs.is_empty() {
+            return Err(ToolError::InvalidArgs("'edits' array must not be empty".into()));
+        }
+    } else {
+        pairs.push((req_str(args, "target")?, req_str(args, "replacement")?));
+    }
 
     ctx.locks.acquire(&ctx.owner_id, &path)?;
     let old = fs::read_to_string(&path)?;
-    let count = old.matches(target).count();
-    if count == 0 {
-        return Err(ToolError::TargetNotFound(raw_path.to_string()));
-    }
-    if count > 1 {
-        return Err(ToolError::AmbiguousTarget {
-            path: raw_path.to_string(),
-            count,
-        });
+
+    let mut new = old.clone();
+    for (target, replacement) in &pairs {
+        let count = new.matches(target).count();
+        if count == 0 {
+            return Err(ToolError::TargetNotFound(raw_path.to_string()));
+        }
+        if count > 1 {
+            return Err(ToolError::AmbiguousTarget {
+                path: raw_path.to_string(),
+                count,
+            });
+        }
+        new = new.replacen(target, replacement, 1);
     }
 
-    let new = old.replacen(target, replacement, 1);
     ctx.snapshots.record(ctx.turn_id, &path)?;
     atomic_write(&path, new.as_bytes())?;
 
     let rel = display_rel(&ctx.workspace_root, &path);
     let diff = unified_diff(&rel, &old, &new);
     Ok(ToolOutput::with_edit(
-        format!("Updated {rel}\n{diff}"),
+        format!("Updated {rel} ({} edit(s))\n{diff}", pairs.len()),
         diff,
         rel,
     ))
@@ -415,6 +450,41 @@ fn search_code(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError>
         .unwrap_or(50) as usize;
     let search_root = resolve_confined(&ctx.workspace_root, rel_root)?;
 
+    // Prefer ripgrep when installed (automatically respects .gitignore).
+    if let Ok(output) = Command::new("rg")
+        .args([
+            "--line-number",
+            "--no-heading",
+            "--fixed-strings",
+            "--color",
+            "never",
+            "--max-count",
+            &max_results.to_string(),
+            query,
+        ])
+        .arg(&search_root)
+        .current_dir(&ctx.workspace_root)
+        .output()
+        && (output.status.success() || output.status.code() == Some(1))
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let root_str = ctx.workspace_root.to_string_lossy();
+        let hits: Vec<String> = stdout
+            .lines()
+            .take(max_results)
+            .map(|l| {
+                l.strip_prefix(root_str.as_ref())
+                    .map(|r| r.trim_start_matches('/').to_string())
+                    .unwrap_or_else(|| l.to_string())
+            })
+            .collect();
+        return if hits.is_empty() {
+            Ok(ToolOutput::ok("No matches found."))
+        } else {
+            Ok(ToolOutput::ok(hits.join("\n")))
+        };
+    }
+
     let mut hits = Vec::new();
     for entry in WalkDir::new(&search_root)
         .into_iter()
@@ -468,36 +538,88 @@ fn list_dir(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
     Ok(ToolOutput::ok(entries.join("\n")))
 }
 
-fn run_command(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
+/// Runs a shell command with timeout enforcement and cancellation kill.
+pub fn run_command_with_cancel(
+    ctx: &ToolContext,
+    args: &Value,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<ToolOutput, ToolError> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
     let command = req_str(args, "command")?;
-    let output = Command::new("sh")
+    let mut child = Command::new("sh")
         .arg("-c")
         .arg(command)
         .current_dir(&ctx.workspace_root)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| ToolError::Command(e.to_string()))?;
 
-    let mut combined = String::new();
-    combined.push_str(&String::from_utf8_lossy(&output.stdout));
-    if !output.stderr.is_empty() {
-        if !combined.is_empty() {
-            combined.push('\n');
+    let timeout = Duration::from_secs(ctx.command_timeout_secs.max(1));
+    let started = Instant::now();
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(ToolOutput {
+                ok: false,
+                text: "[cancelled] command terminated".to_string(),
+                diff: None,
+                changed_files: Vec::new(),
+            });
         }
-        combined.push_str(&String::from_utf8_lossy(&output.stderr));
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(ToolOutput {
+                ok: false,
+                text: format!("[timeout] command exceeded {}s and was killed", timeout.as_secs()),
+                diff: None,
+                changed_files: Vec::new(),
+            });
+        }
+        match child.try_wait().map_err(|e| ToolError::Command(e.to_string()))? {
+            Some(st) => break st,
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+
+    let mut combined = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut combined);
+    }
+    if let Some(mut stderr) = child.stderr.take() {
+        let mut err_buf = String::new();
+        let _ = stderr.read_to_string(&mut err_buf);
+        if !err_buf.is_empty() {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&err_buf);
+        }
     }
     if combined.len() > ctx.max_command_bytes {
         combined.truncate(ctx.max_command_bytes);
         combined.push_str("\n... [truncated]");
     }
 
-    let ok = output.status.success();
-    let code = output.status.code().unwrap_or(-1);
+    let ok = status.success();
+    let code = status.code().unwrap_or(-1);
     Ok(ToolOutput {
         ok,
         text: format!("[exit {code}]\n{combined}"),
         diff: None,
         changed_files: Vec::new(),
     })
+}
+
+fn run_command(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    run_command_with_cancel(ctx, args, &cancel)
 }
 
 fn git_ops(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
@@ -664,6 +786,62 @@ mod tests {
 
         execute_tool(&mut ctx, "undo_edit", &json!({"scope": "last_edit"})).unwrap();
         assert!(fs::read_to_string(dir.join("lib.rs")).unwrap().contains("fn b()"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_edit_is_atomic_and_command_timeout_works() {
+        let dir = temp_workspace("multi_timeout");
+        let mut ctx = ToolContext::new(dir.clone(), "main");
+        execute_tool(
+            &mut ctx,
+            "write_file",
+            &json!({"path": "m.rs", "content": "let a = 1;\nlet b = 2;\n"}),
+        )
+        .unwrap();
+
+        // Batch edit succeeds cleanly
+        execute_tool(
+            &mut ctx,
+            "edit_file",
+            &json!({
+                "path": "m.rs",
+                "edits": [
+                    { "target": "let a = 1;", "replacement": "let a = 10;" },
+                    { "target": "let b = 2;", "replacement": "let b = 20;" }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("m.rs")).unwrap(),
+            "let a = 10;\nlet b = 20;\n"
+        );
+
+        // Second edit missing leaves file untouched
+        let err = execute_tool(
+            &mut ctx,
+            "edit_file",
+            &json!({
+                "path": "m.rs",
+                "edits": [
+                    { "target": "let a = 10;", "replacement": "let a = 99;" },
+                    { "target": "nonexistent", "replacement": "x" }
+                ]
+            }),
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            fs::read_to_string(dir.join("m.rs")).unwrap(),
+            "let a = 10;\nlet b = 20;\n"
+        );
+
+        // Timeout kills long command
+        ctx.command_timeout_secs = 1;
+        let out = execute_tool(&mut ctx, "run_command", &json!({"command": "sleep 5"})).unwrap();
+        assert!(!out.ok);
+        assert!(out.text.contains("[timeout]"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 

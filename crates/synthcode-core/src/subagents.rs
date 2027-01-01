@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use synthcode_config::{PermissionMode, SubagentConfig};
-use synthcode_tools::snapshot::create_git_worktree;
+use synthcode_tools::snapshot::{create_git_worktree, remove_git_worktree};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -49,6 +49,7 @@ pub struct SubagentManager {
     counter: usize,
     records: HashMap<String, SubagentRecord>,
     cancels: HashMap<String, Arc<AtomicBool>>,
+    inboxes: HashMap<String, std::sync::mpsc::Sender<String>>,
 }
 
 impl SubagentManager {
@@ -58,7 +59,21 @@ impl SubagentManager {
             counter: 0,
             records: HashMap::new(),
             cancels: HashMap::new(),
+            inboxes: HashMap::new(),
         }
+    }
+
+    pub fn attach_inbox(&mut self, id: &str, tx: std::sync::mpsc::Sender<String>) {
+        self.inboxes.insert(id.to_string(), tx);
+    }
+
+    pub fn send_follow_up(&self, id: &str, message: String) -> Result<(), SubagentError> {
+        let tx = self
+            .inboxes
+            .get(id)
+            .ok_or_else(|| SubagentError::NotFound(id.to_string()))?;
+        tx.send(message)
+            .map_err(|_| SubagentError::Worktree(format!("subagent '{id}' worker closed")))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -119,26 +134,33 @@ impl SubagentManager {
         Ok((record, cancel))
     }
 
-    pub fn stop(&mut self, id: &str) -> Result<SubagentRecord, SubagentError> {
+    pub fn stop(&mut self, repo_root: &std::path::Path, id: &str) -> Result<SubagentRecord, SubagentError> {
         let cancel = self
             .cancels
             .get(id)
             .ok_or_else(|| SubagentError::NotFound(id.to_string()))?;
         cancel.store(true, Ordering::Relaxed);
+        self.inboxes.remove(id);
         let rec = self
             .records
             .get_mut(id)
             .ok_or_else(|| SubagentError::NotFound(id.to_string()))?;
         rec.status = SubagentStatus::Stopped;
         rec.summary = "stopped by request".to_string();
+        if let Some(wt) = rec.worktree_path.take() {
+            let _ = remove_git_worktree(repo_root, &wt);
+        }
         Ok(rec.clone())
     }
 
-    pub fn complete(&mut self, id: &str, summary: String, touched_files: Vec<String>) {
+    pub fn complete(&mut self, repo_root: &std::path::Path, id: &str, summary: String, touched_files: Vec<String>) {
         if let Some(rec) = self.records.get_mut(id) {
             rec.status = SubagentStatus::Completed;
             rec.summary = summary;
             rec.touched_files = touched_files;
+            if let Some(wt) = rec.worktree_path.take() {
+                let _ = remove_git_worktree(repo_root, &wt);
+            }
         }
     }
 

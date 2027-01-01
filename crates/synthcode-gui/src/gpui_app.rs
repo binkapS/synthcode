@@ -1,20 +1,41 @@
 //! Native desktop workbench rendered with `gpui-kit` (`gpui` + `gpui-base` + `gpui-component`).
+//! Connected to a live `FrontendHandle` for prompt submission, mode switching, diff toggling,
+//! undo, cancel, and Phonon voice selection.
 
 use crate::{CenterTab, GuiWorkbenchState};
 use gpui_kit::{component::label::Label, *};
+use synthcode_channels::{FrontendHandle, HarnessCommand, UndoScope};
+use synthcode_config::PermissionMode;
 
 pub struct WorkbenchView {
     pub state: GuiWorkbenchState,
+    handle: Option<FrontendHandle>,
 }
 
 impl WorkbenchView {
-    pub fn new(state: GuiWorkbenchState) -> Self {
-        Self { state }
+    pub fn new(state: GuiWorkbenchState, handle: Option<FrontendHandle>) -> Self {
+        Self { state, handle }
+    }
+
+    fn drain_events(&mut self) {
+        if let Some(h) = &self.handle {
+            while let Ok(evt) = h.event_rx.try_recv() {
+                self.state.apply_event(&evt);
+            }
+        }
+    }
+
+    fn send(&self, cmd: HarnessCommand) {
+        if let Some(h) = &self.handle {
+            let _ = h.cmd_tx.send(cmd);
+        }
     }
 }
 
 impl Render for WorkbenchView {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drain_events();
+
         let header = format!(
             "synthcode | {} | {}:{} | {:?} | voice: {} | stt: {} | rms: {:.2}",
             self.state.workspace,
@@ -26,20 +47,13 @@ impl Render for WorkbenchView {
             self.state.waveform_rms
         );
 
-        let voice_summary = self
+        let voice_rows = self
             .state
             .voice_catalog
             .iter()
             .take(8)
-            .map(|v| {
-                if v.id == self.state.active_voice {
-                    format!("* {}", v.id)
-                } else {
-                    format!("  {}", v.id)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+            .cloned()
+            .collect::<Vec<_>>();
 
         let subagents_summary = if self.state.subagents.is_empty() {
             "(none)".to_string()
@@ -60,7 +74,8 @@ impl Render for WorkbenchView {
         let center_body = match self.state.center_tab {
             CenterTab::Timeline => {
                 if self.state.timeline.is_empty() {
-                    "Ready. Enter a prompt or press Ctrl+Space for Moonshine STT.".to_string()
+                    "Ready. Use the toolbar buttons to toggle diffs, switch mode, pick a voice, or undo."
+                        .to_string()
                 } else {
                     self.state.timeline.join("\n")
                 }
@@ -80,7 +95,7 @@ impl Render for WorkbenchView {
         };
 
         let prompt_line = if self.state.prompt_text.is_empty() {
-            "Prompt: (empty)".to_string()
+            "Prompt: (type via CLI/WebUI or voice STT)".to_string()
         } else {
             format!("Prompt: {}", self.state.prompt_text)
         };
@@ -91,7 +106,69 @@ impl Render for WorkbenchView {
             .size_full()
             .p_3()
             .gap_2()
-            .child(div().p_2().child(Label::new(header)))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_3()
+                    .p_2()
+                    .child(Label::new(header))
+                    .child(
+                        div()
+                            .id("btn-tab")
+                            .cursor_pointer()
+                            .px_2()
+                            .child(Label::new("[Toggle Diff]"))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.state.center_tab = match view.state.center_tab {
+                                    CenterTab::Timeline => CenterTab::DiffReviewer,
+                                    CenterTab::DiffReviewer => CenterTab::Timeline,
+                                };
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("btn-mode")
+                            .cursor_pointer()
+                            .px_2()
+                            .child(Label::new("[Cycle Mode]"))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.state.mode = match view.state.mode {
+                                    PermissionMode::ReadOnly => PermissionMode::Ask,
+                                    PermissionMode::Ask => PermissionMode::AutoEdit,
+                                    PermissionMode::AutoEdit => PermissionMode::Trusted,
+                                    PermissionMode::Trusted => PermissionMode::ReadOnly,
+                                };
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("btn-undo")
+                            .cursor_pointer()
+                            .px_2()
+                            .child(Label::new("[Undo]"))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.send(HarnessCommand::Undo {
+                                    scope: UndoScope::LastEdit,
+                                });
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("btn-stop")
+                            .cursor_pointer()
+                            .px_2()
+                            .child(Label::new("[Stop]"))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.send(HarnessCommand::CancelTurn);
+                                view.send(HarnessCommand::StopSpeech);
+                                cx.notify();
+                            })),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -103,9 +180,28 @@ impl Render for WorkbenchView {
                             .flex()
                             .flex_col()
                             .w(px(220.0))
-                            .gap_2()
+                            .gap_1()
                             .child(Label::new("Phonon Voices"))
-                            .child(Label::new(voice_summary))
+                            .children(voice_rows.into_iter().map(|v| {
+                                let vid = v.id.clone();
+                                let label = if v.id == self.state.active_voice {
+                                    format!("* {}", v.id)
+                                } else {
+                                    format!("  {}", v.id)
+                                };
+                                let elem_id = SharedString::from(format!("voice-{vid}"));
+                                div()
+                                    .id(elem_id)
+                                    .cursor_pointer()
+                                    .child(Label::new(label))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.state.active_voice = vid.clone();
+                                        view.send(HarnessCommand::SelectVoice {
+                                            voice_id: vid.clone(),
+                                        });
+                                        cx.notify();
+                                    }))
+                            }))
                             .child(Label::new("Subagents"))
                             .child(Label::new(subagents_summary)),
                     )
@@ -123,15 +219,16 @@ impl Render for WorkbenchView {
     }
 }
 
-/// Opens the native `gpui-kit` desktop workbench window.
-pub fn launch_workbench(state: GuiWorkbenchState) {
+/// Opens the native `gpui-kit` desktop workbench window wired to `handle`.
+pub fn launch_workbench(state: GuiWorkbenchState, handle: Option<FrontendHandle>) {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
             let initial = state.clone();
+            let fe = handle;
             gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(|_| WorkbenchView::new(initial))
+                cx.new(|_| WorkbenchView::new(initial, fe))
             })
             .detach_and_log_err(cx);
         });
