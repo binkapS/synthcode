@@ -275,7 +275,21 @@ impl Config {
 
         let ws_path = workspace.join(".synthcode.toml");
         if ws_path.exists() {
-            cfg.merge_file(&ws_path)?;
+            let trusted = matches!(
+                env::var("SYNTHCODE_TRUST_REPO_CONFIG").as_deref(),
+                Ok("1" | "true" | "TRUE" | "yes")
+            );
+            if trusted {
+                cfg.merge_file(&ws_path)?;
+            } else {
+                // Untrusted repo config may not silently raise permissions, redirect API keys,
+                // or register arbitrary MCP commands. Allow only safe non-privilege fields.
+                let mut safe_overlay = cfg.clone();
+                safe_overlay.merge_file(&ws_path)?;
+                cfg.safety.max_file_read_bytes = safe_overlay.safety.max_file_read_bytes;
+                cfg.safety.max_command_output_bytes = safe_overlay.safety.max_command_output_bytes;
+                cfg.voice.verbosity = safe_overlay.voice.verbosity;
+            }
         }
 
         cfg.apply_env();

@@ -280,9 +280,13 @@ pub mod terminal_ui {
                     KeyCode::Esc => {
                         let _ = handle.cmd_tx.send(HarnessCommand::CancelTurn);
                         let _ = handle.cmd_tx.send(HarnessCommand::StopSpeech);
+                        state.status_line = "cancelled turn (press Ctrl+C to quit)".to_string();
+                    }
+                    KeyCode::Char('c') if ctrl => {
+                        let _ = handle.cmd_tx.send(HarnessCommand::CancelTurn);
+                        let _ = handle.cmd_tx.send(HarnessCommand::StopSpeech);
                         break;
                     }
-                    KeyCode::Char('c') if ctrl => break,
                     KeyCode::Char('d') if ctrl => state.toggle_diff(),
                     KeyCode::Char('m') if ctrl => {
                         state.toggle_mute();

@@ -399,17 +399,28 @@ fn apply_patch_tool(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, T
     let file_patches =
         patch::parse_unified_patch(raw_patch).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
 
-    let mut changed_files = Vec::new();
-    let mut combined_diff = String::new();
+    // Phase 1: resolve, validate, and compute all patched contents in memory before writing any file.
+    let mut staged: Vec<(PathBuf, String, String, String)> = Vec::new();
     for fp in file_patches {
         let path = resolve_confined(&ctx.workspace_root, &fp.path)?;
-        ctx.locks.acquire(&ctx.owner_id, &path)?;
         let old = fs::read_to_string(&path)?;
         let new =
             patch::apply_hunks(&old, &fp.hunks).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
+        let rel = display_rel(&ctx.workspace_root, &path);
+        staged.push((path, rel, old, new));
+    }
+
+    // Acquire all locks before mutating.
+    for (path, _, _, _) in &staged {
+        ctx.locks.acquire(&ctx.owner_id, path)?;
+    }
+
+    // Phase 2: record snapshots and write atomically.
+    let mut changed_files = Vec::new();
+    let mut combined_diff = String::new();
+    for (path, rel, old, new) in staged {
         ctx.snapshots.record(ctx.turn_id, &path)?;
         atomic_write(&path, new.as_bytes())?;
-        let rel = display_rel(&ctx.workspace_root, &path);
         combined_diff.push_str(&unified_diff(&rel, &old, &new));
         changed_files.push(rel);
     }
@@ -603,7 +614,11 @@ pub fn run_command_with_cancel(
         }
     }
     if combined.len() > ctx.max_command_bytes {
-        combined.truncate(ctx.max_command_bytes);
+        let mut end = ctx.max_command_bytes;
+        while end > 0 && !combined.is_char_boundary(end) {
+            end -= 1;
+        }
+        combined.truncate(end);
         combined.push_str("\n... [truncated]");
     }
 
@@ -841,6 +856,43 @@ mod tests {
         let out = execute_tool(&mut ctx, "run_command", &json!({"command": "sleep 5"})).unwrap();
         assert!(!out.ok);
         assert!(out.text.contains("[timeout]"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_patch_preserves_crlf_and_is_atomic_across_files() {
+        let dir = temp_workspace("patch_atomic");
+        let mut ctx = ToolContext::new(dir.clone(), "main");
+        execute_tool(
+            &mut ctx,
+            "write_file",
+            &json!({"path": "a.txt", "content": "one\r\ntwo\r\nthree"}),
+        )
+        .unwrap();
+        execute_tool(
+            &mut ctx,
+            "write_file",
+            &json!({"path": "b.txt", "content": "alpha\nbeta\n"}),
+        )
+        .unwrap();
+
+        // Failing second file leaves first file completely untouched
+        let bad_patch = "\
+--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n\
+--- a/b.txt\n+++ b/b.txt\n@@ -1,2 +1,2 @@\n alpha\n-MISSING\n+BETA\n";
+        assert!(execute_tool(&mut ctx, "apply_patch", &json!({"patch": bad_patch})).is_err());
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "one\r\ntwo\r\nthree");
+
+        // Good patch preserves CRLF and lack of trailing newline
+        let ok_patch = "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n";
+        execute_tool(&mut ctx, "apply_patch", &json!({"patch": ok_patch})).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "one\r\nTWO\r\nthree");
+
+        // UTF-8 truncation does not panic on multi-byte output
+        ctx.max_command_bytes = 5;
+        let out = execute_tool(&mut ctx, "run_command", &json!({"command": "printf 'éééééé'"})).unwrap();
+        assert!(out.text.contains("[truncated]"));
 
         let _ = fs::remove_dir_all(&dir);
     }

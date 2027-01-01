@@ -391,7 +391,8 @@ pub fn serve_blocking(
     let token = generate_session_token();
     let html_with_token = INDEX_HTML.replace("__SYNTHCODE_TOKEN__", &token);
     let health_json = serde_json::to_string(&health_payload(&cfg))?;
-    let voices_json = serde_json::to_string(&catalog::builtin_voices())?;
+    let voices_dir = synthcode_voice::cache::VoicePaths::default_locations().voices_dir;
+    let voices_json = serde_json::to_string(&catalog::list_catalog(&voices_dir))?;
 
     for mut req in server.incoming_requests() {
         let url = req.url().split('?').next().unwrap_or("/");
@@ -502,7 +503,11 @@ pub fn serve_blocking(
                         let _ = req.respond(tiny_http::Response::from_string(r#"{"ok":true}"#));
                     }
                     Err(e) => {
-                        let msg = format!(r#"{{"ok":false,"error":"{e}"}}"#);
+                        let msg = serde_json::json!({
+                            "ok": false,
+                            "error": e.to_string(),
+                        })
+                        .to_string();
                         let _ = req
                             .respond(tiny_http::Response::from_string(msg).with_status_code(400));
                     }

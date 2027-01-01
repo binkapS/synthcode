@@ -34,6 +34,7 @@ OPTIONS:
   --read-only         Force read-only mode
   --auto-edit         Allow workspace edits without prompting
   --format <FMT>      text (default) | json
+  --allow-remote      Allow 'serve --bind' on non-loopback addresses
   --max-steps <N>     Maximum tool loop iterations (default: 16)
   -h, --help          Show this help
 ";
@@ -60,6 +61,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let model: Option<String> = pargs.opt_value_from_str("--model")?;
     let read_only = pargs.contains("--read-only");
     let auto_edit = pargs.contains("--auto-edit");
+    let allow_remote = pargs.contains("--allow-remote");
     let format: String = pargs
         .opt_value_from_str("--format")?
         .unwrap_or_else(|| "text".to_string());
@@ -161,6 +163,13 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         "serve" => {
             #[cfg(feature = "webui")]
             {
+                let is_loopback = bind_addr.starts_with("127.0.0.1:")
+                    || bind_addr.starts_with("localhost:")
+                    || bind_addr.starts_with("[::1]:");
+                if !is_loopback && !allow_remote {
+                    eprintln!("refusing non-loopback bind '{bind_addr}' without --allow-remote");
+                    return Ok(1);
+                }
                 let hub = synthcode_webui::EventHub::new();
                 let cmd_queue: std::sync::Arc<
                     std::sync::Mutex<Vec<synthcode_channels::HarnessCommand>>,
@@ -293,7 +302,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             }
             #[cfg(not(feature = "webui"))]
             {
-                let _ = bind_addr;
+                let _ = (bind_addr, allow_remote);
                 eprintln!("serve requires Cargo feature 'webui' (run with: cargo run --features webui -- serve)");
                 return Ok(1);
             }

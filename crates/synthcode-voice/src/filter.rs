@@ -7,13 +7,19 @@ pub fn normalize_for_speech(input: &str, verbosity: VoiceVerbosity) -> String {
     match verbosity {
         VoiceVerbosity::Off => return String::new(),
         VoiceVerbosity::Alerts => {
-            // Only keep short status-like lines; drop everything else.
-            return input
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty() && !l.starts_with("```"))
-                .map(|l| l.chars().take(120).collect())
-                .unwrap_or_default();
+            let mut in_fence = false;
+            for raw in input.lines() {
+                let t = raw.trim();
+                if t.starts_with("```") {
+                    in_fence = !in_fence;
+                    continue;
+                }
+                if in_fence || t.is_empty() {
+                    continue;
+                }
+                return clean_prose_line(t).chars().take(120).collect();
+            }
+            return String::new();
         }
         VoiceVerbosity::Summary | VoiceVerbosity::Full => {}
     }
@@ -50,8 +56,13 @@ pub fn normalize_for_speech(input: &str, verbosity: VoiceVerbosity) -> String {
             continue;
         }
 
-        // Collapse unified diff header / hunk lines.
-        if trimmed.starts_with("@@") || trimmed.starts_with("+++ ") || trimmed.starts_with("--- ") {
+        // Collapse unified diff header / hunk / raw patch lines.
+        if trimmed.starts_with("@@")
+            || trimmed.starts_with("+++ ")
+            || trimmed.starts_with("--- ")
+            || (raw_line.starts_with('+') && !raw_line.starts_with("++"))
+            || (raw_line.starts_with('-') && !raw_line.starts_with("--"))
+        {
             continue;
         }
 
@@ -76,8 +87,9 @@ fn clean_prose_line(line: &str) -> String {
         .trim_start_matches("* ")
         .trim();
 
+    let stripped_links = strip_markdown_links(s);
     let mut words = Vec::new();
-    for token in s.split_whitespace() {
+    for token in stripped_links.split_whitespace() {
         // Skip bare URLs.
         if token.starts_with("http://") || token.starts_with("https://") {
             continue;
@@ -114,6 +126,28 @@ fn clean_prose_line(line: &str) -> String {
     }
 
     words.join(" ")
+}
+
+fn strip_markdown_links(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(mid) = after_open.find("](") {
+            let text = &after_open[..mid];
+            let after_mid = &after_open[mid + 2..];
+            if let Some(close) = after_mid.find(')') {
+                out.push_str(text);
+                rest = &after_mid[close + 1..];
+                continue;
+            }
+        }
+        out.push('[');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_hex_hash(s: &str) -> bool {

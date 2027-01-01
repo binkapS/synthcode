@@ -105,10 +105,16 @@ pub fn atomic_write(target: &Path, content: &[u8]) -> Result<(), WorkspaceError>
     );
     let tmp_path = parent.join(tmp_name);
 
+    let existing_perms = fs::metadata(target).ok().map(|m| m.permissions());
+
     let write_res = (|| {
         let mut f = fs::File::create(&tmp_path)?;
         f.write_all(content)?;
         f.sync_all()?;
+        if let Some(perms) = existing_perms {
+            let _ = f.set_permissions(perms);
+        }
+        drop(f);
         fs::rename(&tmp_path, target)?;
         Ok(())
     })();

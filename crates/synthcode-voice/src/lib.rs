@@ -137,6 +137,9 @@ mod tests {
         assert!(spoken.contains("Updated a rust snippet of 2 lines."));
         assert!(spoken.contains("hash a3f9"));
         assert!(!spoken.contains("fn main()"));
+
+        let alerts = normalize_for_speech("```rust\nlet secret = 1;\n```\nSee [docs](https://example.com) now.", VoiceVerbosity::Alerts);
+        assert_eq!(alerts, "See docs now.");
     }
 
     #[test]
@@ -173,7 +176,14 @@ mod tests {
         assert!(!vad.feed(&[0.01; 16])); // hangs over & drops
         assert!(rms_amplitude(&[0.5, -0.5]) > 0.4);
 
-        let wav = std::env::temp_dir().join("synthcode_voice_test.wav");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let wav = std::env::temp_dir().join(format!(
+            "synthcode_voice_test_{}_{nanos}.wav",
+            std::process::id()
+        ));
         write_wav_pcm16(&wav, PHONON_SAMPLE_RATE, &[0, 1000, -1000]).unwrap();
         let meta = std::fs::metadata(&wav).unwrap();
         assert_eq!(meta.len(), 44 + 6);

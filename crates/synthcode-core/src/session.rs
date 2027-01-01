@@ -24,11 +24,20 @@ pub fn sessions_dir() -> PathBuf {
 }
 
 pub fn new_session_id() -> String {
-    let secs = SystemTime::now()
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    format!("session-{secs}")
+        .as_nanos();
+    format!("session-{nanos}-{:x}", std::process::id())
+}
+
+/// Validates a session ID so it cannot traverse outside the sessions directory.
+pub fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 pub fn append_entry(session_id: &str, kind: &str, text: &str) -> std::io::Result<()> {
@@ -71,6 +80,12 @@ pub fn list_sessions() -> Vec<String> {
 }
 
 pub fn load_session(session_id: &str) -> std::io::Result<Vec<SessionEntry>> {
+    if !is_valid_session_id(session_id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid session id '{session_id}'"),
+        ));
+    }
     let path = sessions_dir().join(format!("{session_id}.jsonl"));
     let file = fs::File::open(path)?;
     let reader = BufReader::new(file);

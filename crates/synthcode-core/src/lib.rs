@@ -205,6 +205,9 @@ impl Harness {
             }
 
             for tc in resp.tool_calls {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
                 stats.tool_calls += 1;
                 let summary = format!("{}({})", tc.name, tc.arguments);
                 on_event(HarnessEvent::ToolRequested {
@@ -342,7 +345,27 @@ impl Harness {
                         return "error: denied by user".to_string();
                     }
                 }
-                PermissionMode::AutoEdit | PermissionMode::Trusted => {}
+                PermissionMode::AutoEdit => {
+                    // Auto-allow file edits, but prompt for arbitrary shell commands.
+                    if name == "run_command" {
+                        let preview = args.to_string();
+                        on_event(HarnessEvent::ApprovalRequired {
+                            call_id: call_id.to_string(),
+                            reason: "shell command requires approval in auto-edit mode".to_string(),
+                            preview: preview.clone(),
+                        });
+                        if !approve(call_id, name, &preview) {
+                            on_event(HarnessEvent::ToolCompleted {
+                                call_id: call_id.to_string(),
+                                ok: false,
+                                output_summary: "denied by user".to_string(),
+                                changed_files: Vec::new(),
+                            });
+                            return "error: denied by user".to_string();
+                        }
+                    }
+                }
+                PermissionMode::Trusted => {}
             }
         }
 
@@ -355,13 +378,13 @@ impl Harness {
 
         match tool_result {
             Ok(out) => {
-                if let Some(diff) = &out.diff
-                    && let Some(path) = out.changed_files.first()
-                {
-                    on_event(HarnessEvent::DiffUpdated {
-                        path: path.clone(),
-                        unified_diff: diff.clone(),
-                    });
+                if let Some(diff) = &out.diff {
+                    for path in &out.changed_files {
+                        on_event(HarnessEvent::DiffUpdated {
+                            path: path.clone(),
+                            unified_diff: diff.clone(),
+                        });
+                    }
                 }
                 let safe_text = redact_secrets(&out.text);
                 on_event(HarnessEvent::ToolCompleted {
@@ -578,6 +601,14 @@ data: {\"type\":\"message_stop\"}\n";
         assert_eq!(a_res.tool_calls[0].arguments["path"], ".");
         assert_eq!(a_res.prompt_tokens, 9);
         assert_eq!(a_res.completion_tokens, 4);
+    }
+
+    #[test]
+    fn session_id_rejects_path_traversal() {
+        assert!(session::is_valid_session_id("session-1234-ab"));
+        assert!(!session::is_valid_session_id("../../etc/passwd"));
+        assert!(!session::is_valid_session_id("foo/bar"));
+        assert!(session::load_session("../escape").is_err());
     }
 
     #[test]

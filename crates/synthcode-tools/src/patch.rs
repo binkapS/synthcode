@@ -107,8 +107,13 @@ fn parse_old_start(header: &str) -> Result<usize, PatchError> {
         .map_err(|_| PatchError::InvalidFormat(format!("bad line number in: {header}")))
 }
 
-/// Applies parsed hunks to `original` text and returns the patched text.
+/// Applies parsed hunks to `original` text, preserving line endings (CRLF vs LF)
+/// and original trailing-newline state.
 pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String, PatchError> {
+    if hunks.is_empty() {
+        return Err(PatchError::InvalidFormat("patch contains no hunks".into()));
+    }
+    let line_ending = if original.contains("\r\n") { "\r\n" } else { "\n" };
     let had_trailing_nl = original.ends_with('\n');
     let mut lines: Vec<String> = original.lines().map(ToOwned::to_owned).collect();
     let mut offset: isize = 0;
@@ -146,9 +151,9 @@ pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String, PatchError>
         offset += added as isize - consumed as isize;
     }
 
-    let mut result = lines.join("\n");
-    if had_trailing_nl || !result.is_empty() {
-        result.push('\n');
+    let mut result = lines.join(line_ending);
+    if had_trailing_nl && !result.is_empty() {
+        result.push_str(line_ending);
     }
     Ok(result)
 }

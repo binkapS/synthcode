@@ -204,6 +204,7 @@ impl LlmProvider for OpenAiCompatProvider {
             "model": self.model,
             "messages": messages,
             "stream": true,
+            "stream_options": { "include_usage": true },
         });
         if !req.tools.is_empty() {
             let tools: Vec<Value> = req
@@ -223,7 +224,11 @@ impl LlmProvider for OpenAiCompatProvider {
             body["tools"] = Value::Array(tools);
         }
 
-        let mut request = ureq::post(&url).set("Content-Type", "application/json");
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(15))
+            .timeout_read(std::time::Duration::from_secs(120))
+            .build();
+        let mut request = agent.post(&url).set("Content-Type", "application/json");
         if let Some(key) = &self.api_key {
             request = request.set("Authorization", &format!("Bearer {key}"));
         }
@@ -291,6 +296,12 @@ pub fn read_openai_sse_stream<R: BufRead>(
         let Ok(v) = serde_json::from_str::<Value>(payload) else {
             continue;
         };
+        if let Some(err_obj) = v.get("error") {
+            return Err(ProviderError::Http {
+                provider: provider.to_string(),
+                message: err_obj.to_string(),
+            });
+        }
         if let Some(u) = v.get("usage") {
             prompt_tokens = u
                 .get("prompt_tokens")
@@ -446,19 +457,30 @@ impl LlmProvider for AnthropicProvider {
             .ok_or_else(|| ProviderError::MissingApiKey(self.id.clone()))?;
 
         let mut system_parts = Vec::new();
-        let mut messages = Vec::new();
+        let mut messages: Vec<Value> = Vec::new();
         for m in &req.messages {
             match m.role {
                 Role::System => system_parts.push(m.content.as_str()),
                 Role::User => messages.push(json!({ "role": "user", "content": m.content })),
-                Role::Tool => messages.push(json!({
-                    "role": "user",
-                    "content": [{
+                Role::Tool => {
+                    let block = json!({
                         "type": "tool_result",
                         "tool_use_id": m.tool_call_id,
                         "content": m.content,
-                    }]
-                })),
+                    });
+                    // Group consecutive tool_result blocks into a single user message.
+                    if let Some(last) = messages.last_mut()
+                        && last.get("role").and_then(Value::as_str) == Some("user")
+                        && let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut)
+                    {
+                        arr.push(block);
+                    } else {
+                        messages.push(json!({
+                            "role": "user",
+                            "content": [block]
+                        }));
+                    }
+                }
                 Role::Assistant => {
                     let mut blocks = Vec::new();
                     if !m.content.is_empty() {
@@ -501,7 +523,12 @@ impl LlmProvider for AnthropicProvider {
             body["tools"] = Value::Array(tools);
         }
 
-        let mut request = ureq::post(&self.base_url)
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(15))
+            .timeout_read(std::time::Duration::from_secs(120))
+            .build();
+        let mut request = agent
+            .post(&self.base_url)
             .set("Content-Type", "application/json")
             .set("x-api-key", api_key)
             .set("anthropic-version", "2023-06-01");
@@ -613,12 +640,24 @@ pub fn read_anthropic_sse_stream<R: BufRead>(
                 }
             }
             Some("message_delta") => {
-                if let Some(u) = v.get("usage") {
+                if let Some(err_obj) = v.get("error") {
+            return Err(ProviderError::Http {
+                provider: provider.to_string(),
+                message: err_obj.to_string(),
+            });
+        }
+        if let Some(u) = v.get("usage") {
                     completion_tokens = u
                         .get("output_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(completion_tokens as u64) as usize;
                 }
+            }
+            Some("error") => {
+                return Err(ProviderError::Http {
+                    provider: provider.to_string(),
+                    message: v.get("error").map(Value::to_string).unwrap_or_default(),
+                });
             }
             Some("message_stop") => break,
             _ => {}

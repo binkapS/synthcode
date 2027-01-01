@@ -59,6 +59,27 @@ impl McpClient {
         })
     }
 
+    /// Performs the MCP `initialize` + `notifications/initialized` handshake.
+    pub fn initialize(&mut self) -> Result<Value, McpError> {
+        let res = self.call_raw(
+            "initialize",
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "synthcode", "version": env!("CARGO_PKG_VERSION") }
+            }),
+        )?;
+        let note = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {}
+        })
+        .to_string();
+        writeln!(self.stdin, "{note}")?;
+        self.stdin.flush()?;
+        Ok(res)
+    }
+
     pub fn call_raw(&mut self, method: &str, params: Value) -> Result<Value, McpError> {
         let id = self.next_id;
         self.next_id += 1;
@@ -66,9 +87,23 @@ impl McpClient {
         writeln!(self.stdin, "{payload}")?;
         self.stdin.flush()?;
 
-        let mut line = String::new();
-        self.stdout.read_line(&mut line)?;
-        parse_jsonrpc_response(&line)
+        // Skip notifications / unrelated lines until we see the matching response id.
+        loop {
+            let mut line = String::new();
+            let n = self.stdout.read_line(&mut line)?;
+            if n == 0 {
+                return Err(McpError::Rpc(format!(
+                    "MCP server closed stdout waiting for response id {id}"
+                )));
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if v.get("id").and_then(Value::as_u64) != Some(id) {
+                continue;
+            }
+            return parse_jsonrpc_response(&line);
+        }
     }
 
     pub fn list_tools(&mut self) -> Result<Vec<McpToolInfo>, McpError> {

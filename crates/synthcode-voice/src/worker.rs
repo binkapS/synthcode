@@ -5,7 +5,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
 pub enum WorkerRequest {
-    Speak { text: String, voice: VoiceSpec },
+    Speak {
+        queued_gen: u64,
+        text: String,
+        voice: VoiceSpec,
+    },
     Shutdown,
 }
 
@@ -37,7 +41,15 @@ impl TtsWorker {
                 while let Ok(req) = req_rx.recv() {
                     match req {
                         WorkerRequest::Shutdown => break,
-                        WorkerRequest::Speak { text, voice } => {
+                        WorkerRequest::Speak {
+                            queued_gen,
+                            text,
+                            voice,
+                        } => {
+                            // Drop stale utterances queued before an interrupt/barge-in.
+                            if queued_gen < ctrl.current_generation() {
+                                continue;
+                            }
                             let (generation, cancel) = ctrl.begin_utterance();
                             let _ = evt_tx.send(WorkerEvent::Started {
                                 generation,
@@ -77,6 +89,7 @@ impl TtsWorker {
 
     pub fn speak(&self, text: impl Into<String>, voice: VoiceSpec) {
         let _ = self.tx.send(WorkerRequest::Speak {
+            queued_gen: self.barge_in.current_generation(),
             text: text.into(),
             voice,
         });
