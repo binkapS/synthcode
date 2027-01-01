@@ -431,6 +431,7 @@ fn apply_patch_tool(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, T
             ctx.locks.release_owner(&ctx.owner_id);
             return Err(e.into());
         }
+        let _ = ctx.snapshots.persist_last();
         if let Err(e) = atomic_write(&path, new.as_bytes()) {
             for (bp, bytes) in written_backups {
                 let _ = atomic_write(&bp, &bytes);
@@ -476,6 +477,7 @@ fn write_file(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, ToolErr
     }
     let res = (|| -> Result<ToolOutput, ToolError> {
         ctx.snapshots.record(ctx.turn_id, &path)?;
+        let _ = ctx.snapshots.persist_last();
         atomic_write(&path, content.as_bytes())?;
         let rel = display_rel(&ctx.workspace_root, &path);
         let diff = unified_diff(&rel, &old, content);
@@ -788,6 +790,15 @@ mod tests {
         let dir = temp_workspace("escape");
         let err = resolve_confined(&dir, "../outside.txt").unwrap_err();
         assert!(matches!(err, WorkspaceError::PathEscape(_)));
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("sym_out");
+            let _ = std::os::unix::fs::symlink("/etc", &link);
+            let sym_err = resolve_confined(&dir, "sym_out/passwd").unwrap_err();
+            assert!(matches!(sym_err, WorkspaceError::PathEscape(_)));
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 

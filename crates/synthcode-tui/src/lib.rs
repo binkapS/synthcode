@@ -298,6 +298,7 @@ pub mod terminal_ui {
 
             if event::poll(Duration::from_millis(50))?
                 && let Event::Key(key) = event::read()?
+                && key.kind == crossterm::event::KeyEventKind::Press
             {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 match key.code {

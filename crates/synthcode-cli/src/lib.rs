@@ -33,8 +33,9 @@ OPTIONS:
   --model <MODEL>     Override model name
   --read-only         Force read-only mode
   --auto-edit         Allow workspace edits without prompting
+  --trusted           Allow workspace edits and shell commands without prompting
   --format <FMT>      text (default) | json
-  --allow-remote      Allow 'serve --bind' on non-loopback addresses
+  --allow-remote      Allow 'serve --bind' on non-loopback addresses (requires SYNTHCODE_WEBUI_TOKEN)
   --max-steps <N>     Maximum tool loop iterations (default: 16)
   -h, --help          Show this help
 ";
@@ -61,10 +62,15 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let model: Option<String> = pargs.opt_value_from_str("--model")?;
     let read_only = pargs.contains("--read-only");
     let auto_edit = pargs.contains("--auto-edit");
+    let trusted = pargs.contains("--trusted");
     let allow_remote = pargs.contains("--allow-remote");
     let format: String = pargs
         .opt_value_from_str("--format")?
         .unwrap_or_else(|| "text".to_string());
+    if !matches!(format.as_str(), "text" | "json") {
+        eprintln!("invalid --format '{format}' (allowed: text, json)");
+        return Ok(1);
+    }
     let group: Option<String> = pargs.opt_value_from_str("--group")?;
     let query: Option<String> = pargs.opt_value_from_str("--query")?;
     let voice_name: Option<String> = pargs.opt_value_from_str("--voice")?;
@@ -87,6 +93,8 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let mut cfg = Config::load(&workspace)?;
     if read_only {
         cfg.permission_mode = PermissionMode::ReadOnly;
+    } else if trusted {
+        cfg.permission_mode = PermissionMode::Trusted;
     } else if auto_edit {
         cfg.permission_mode = PermissionMode::AutoEdit;
     }
@@ -186,6 +194,10 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 let bearer_token = std::env::var("SYNTHCODE_WEBUI_TOKEN")
                     .ok()
                     .filter(|t| !t.trim().is_empty());
+                if !is_loopback && bearer_token.is_none() {
+                    eprintln!("refusing --allow-remote without SYNTHCODE_WEBUI_TOKEN set");
+                    return Ok(1);
+                }
 
                 let worker_queue = std::sync::Arc::clone(&cmd_queue);
                 let worker_hub = hub.clone();
@@ -439,7 +451,10 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                             },
                         )?;
                         let dest = out_path.unwrap_or_else(|| {
-                            std::env::temp_dir().join("synthcode_voice_test.wav")
+                            std::env::temp_dir().join(format!(
+                                "synthcode_voice_test_{}.wav",
+                                std::process::id()
+                            ))
                         });
                         write_wav_pcm16(&dest, sr, &samples)?;
                         println!("Wrote {} samples ({sr} Hz) to {}", samples.len(), dest.display());
@@ -560,11 +575,26 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         _ => {}
     }
 
-    let prompt = rest
+    let mut prompt = rest
         .iter()
         .map(|s| s.to_string_lossy())
         .collect::<Vec<_>>()
         .join(" ");
+
+    // Support piped stdin (e.g., `git diff | synthcode --read-only "review"`).
+    if !io::IsTerminal::is_terminal(&io::stdin()) {
+        use std::io::Read;
+        let mut piped = String::new();
+        let _ = io::stdin().read_to_string(&mut piped);
+        let trimmed = piped.trim();
+        if !trimmed.is_empty() {
+            if prompt.is_empty() {
+                prompt = trimmed.to_string();
+            } else {
+                prompt = format!("{prompt}\n\n{trimmed}");
+            }
+        }
+    }
 
     let mut harness = Harness::new(cfg, workspace, provider.as_deref(), model.as_deref())?;
     let cancel = AtomicBool::new(false);

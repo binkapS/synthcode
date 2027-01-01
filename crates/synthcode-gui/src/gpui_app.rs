@@ -10,6 +10,7 @@ use synthcode_config::PermissionMode;
 pub struct WorkbenchView {
     pub state: GuiWorkbenchState,
     handle: Option<FrontendHandle>,
+    focus_handle: FocusHandle,
 }
 
 impl WorkbenchView {
@@ -18,6 +19,7 @@ impl WorkbenchView {
         handle: Option<FrontendHandle>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus_handle = cx.focus_handle();
         // Poll worker events periodically so live tokens/diffs/subagents repaint automatically.
         cx.spawn(async move |this, cx| {
             loop {
@@ -40,7 +42,11 @@ impl WorkbenchView {
             }
         })
         .detach();
-        Self { state, handle }
+        Self {
+            state,
+            handle,
+            focus_handle,
+        }
     }
 
     fn drain_events(&mut self) {
@@ -121,12 +127,55 @@ impl Render for WorkbenchView {
         };
 
         let prompt_line = if self.state.prompt_text.is_empty() {
-            "Prompt: (type via CLI/WebUI or voice STT)".to_string()
+            "Prompt: (click window and type, Enter to send, Esc to stop)".to_string()
         } else {
-            format!("Prompt: {}", self.state.prompt_text)
+            format!("Prompt: {}_", self.state.prompt_text)
         };
 
         div()
+            .id("workbench-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                let key = event.keystroke.key.as_str();
+                let ctrl = event.keystroke.modifiers.control;
+                match key {
+                    "escape" => {
+                        view.send(HarnessCommand::CancelTurn);
+                        view.send(HarnessCommand::StopSpeech);
+                    }
+                    "backspace" => {
+                        view.state.prompt_text.pop();
+                    }
+                    "enter" => {
+                        let text = std::mem::take(&mut view.state.prompt_text);
+                        if !text.trim().is_empty() {
+                            view.state.timeline.push(format!("> {text}"));
+                            view.send(HarnessCommand::SubmitPrompt {
+                                text,
+                                attachments: Vec::new(),
+                                mode: None,
+                            });
+                        }
+                    }
+                    "u" if ctrl => {
+                        view.send(HarnessCommand::Undo {
+                            scope: UndoScope::LastEdit,
+                        });
+                    }
+                    "space" => {
+                        view.state.prompt_text.push(' ');
+                    }
+                    _ if !ctrl => {
+                        if let Some(ch) = &event.keystroke.key_char {
+                            view.state.prompt_text.push_str(ch);
+                        } else if key.len() == 1 {
+                            view.state.prompt_text.push_str(key);
+                        }
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            }))
             .flex()
             .flex_col()
             .size_full()

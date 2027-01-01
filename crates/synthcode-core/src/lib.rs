@@ -109,16 +109,29 @@ impl Harness {
         (clients, tools)
     }
 
-    /// Approximate token count (chars / 4) and elide oldest non-system messages when exceeding budget.
+    /// Uses the configured `context_window` (default 32k tokens ≈ 96k chars, leaving headroom)
+    /// and elides oldest non-system turns while keeping tool_calls/tool_result pairs intact.
     pub fn compact_messages_if_needed(&mut self) {
-        let max_chars = 120_000usize;
+        let ctx_tokens = self
+            .config
+            .resolve_provider(Some(self.provider.id()), Some(self.provider.model()))
+            .ok()
+            .and_then(|p| p.context_window)
+            .unwrap_or(32_768);
+        let max_chars = (ctx_tokens.saturating_mul(3)).max(8_000);
         let total_chars: usize = self.messages.iter().map(|m| m.content.len()).sum();
         if total_chars <= max_chars || self.messages.len() <= 4 {
             return;
         }
-        // Keep system prompt at index 0 and the most recent 6 messages.
+        // Find a safe cut boundary >= 1 that does not orphan a Role::Tool message.
         let keep_tail = 6usize.min(self.messages.len() - 1);
-        let drop_end = self.messages.len() - keep_tail;
+        let mut drop_end = self.messages.len() - keep_tail;
+        while drop_end > 1
+            && drop_end < self.messages.len()
+            && matches!(self.messages[drop_end].role, provider::Role::Tool)
+        {
+            drop_end -= 1;
+        }
         if drop_end > 1 {
             self.messages.drain(1..drop_end);
         }
@@ -182,6 +195,10 @@ impl Harness {
                         message: "turn cancelled".to_string(),
                         recoverable: true,
                     });
+                    // Avoid leaving a dangling user message on cancellation.
+                    if matches!(self.messages.last().map(|m| &m.role), Some(provider::Role::User)) {
+                        self.messages.pop();
+                    }
                     stats.duration_ms = started.elapsed().as_millis() as u64;
                     on_event(HarnessEvent::TurnFinished {
                         turn_id,
@@ -196,7 +213,16 @@ impl Harness {
                         message: redact_secrets(&e.to_string()),
                         recoverable: true,
                     });
-                    break;
+                    if matches!(self.messages.last().map(|m| &m.role), Some(provider::Role::User)) {
+                        self.messages.pop();
+                    }
+                    stats.duration_ms = started.elapsed().as_millis() as u64;
+                    on_event(HarnessEvent::TurnFinished {
+                        turn_id,
+                        summary: "provider error".to_string(),
+                        stats: stats.clone(),
+                    });
+                    return stats;
                 }
             };
 
@@ -249,9 +275,14 @@ impl Harness {
         }
 
         stats.duration_ms = started.elapsed().as_millis() as u64;
+        on_event(HarnessEvent::Error {
+            code: "max_steps".to_string(),
+            message: format!("reached max steps ({max_steps})"),
+            recoverable: true,
+        });
         on_event(HarnessEvent::TurnFinished {
             turn_id,
-            summary: "max steps reached or interrupted".to_string(),
+            summary: format!("reached max steps ({max_steps})"),
             stats: stats.clone(),
         });
         stats
@@ -728,6 +759,101 @@ data: {\"type\":\"message_stop\"}\n";
         assert!(!session::is_valid_session_id("../../etc/passwd"));
         assert!(!session::is_valid_session_id("foo/bar"));
         assert!(session::load_session("../escape").is_err());
+    }
+
+    #[test]
+    fn end_to_end_harness_edit_loop_over_mock_http_sse() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ws = std::env::temp_dir().join(format!("synthcode_e2e_{nanos}"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("hello.txt"), "hello world\n").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Mock OpenAI-compatible SSE server:
+        // Step 1: calls edit_file on hello.txt
+        // Step 2: replies with final summary
+        let server = std::thread::spawn(move || {
+            for step in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let body = if step == 0 {
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\",\\\"target\\\":\\\"world\\\",\\\"replacement\\\":\\\"synthcode\\\"}\"}}]}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                } else {
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Updated hello.txt successfully.\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let mut cfg = Config::default();
+        cfg.permission_mode = PermissionMode::AutoEdit;
+        cfg.provider.custom.insert(
+            "mock".to_string(),
+            synthcode_config::EndpointConfig {
+                base_url: format!("http://{addr}/v1"),
+                model: "mock-coder".to_string(),
+                api_key_env: None,
+                context_window: Some(16_384),
+                extra_headers: std::collections::BTreeMap::new(),
+            },
+        );
+
+        let mut harness = Harness::new(cfg, ws.clone(), Some("custom.mock"), None).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut saw_diff = false;
+        let mut saw_done = false;
+        let mut final_text = String::new();
+
+        harness.run_turn(
+            "replace world with synthcode in hello.txt",
+            &cancel,
+            4,
+            &mut |evt| match evt {
+                HarnessEvent::DiffUpdated { path, .. } if path == "hello.txt" => saw_diff = true,
+                HarnessEvent::TokenDelta { text, .. } => final_text.push_str(&text),
+                HarnessEvent::TurnFinished { .. } => saw_done = true,
+                _ => {}
+            },
+            &mut |_, _, _| false,
+        );
+
+        server.join().unwrap();
+        assert!(saw_diff);
+        assert!(saw_done);
+        assert_eq!(final_text, "Updated hello.txt successfully.");
+        assert_eq!(
+            std::fs::read_to_string(ws.join("hello.txt")).unwrap(),
+            "hello synthcode\n"
+        );
+
+        // Undo restores original bytes
+        let reverted = harness.tool_ctx.snapshots.undo_last().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(reverted).unwrap(),
+            "hello world\n"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

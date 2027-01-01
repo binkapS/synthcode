@@ -224,11 +224,15 @@ pub struct HealthPayload {
 
 #[derive(Default)]
 struct HubInner {
-    events: VecDeque<HarnessEvent>,
+    next_seq: u64,
+    events: VecDeque<(u64, HarnessEvent)>,
+    diffs: std::collections::BTreeMap<String, String>,
     audio_pcm: VecDeque<i16>,
 }
 
-/// Shared bounded event & PCM audio hub feeding persistent `/api/events` (SSE) and `/api/audio/stream`.
+/// Shared broadcast event ring buffer & PCM audio hub feeding persistent `/api/events` (SSE),
+/// `/api/diff?path=...`, and `/api/audio/stream`. Multiple SSE clients each receive every event
+/// independently using their own cursor.
 #[derive(Clone, Default)]
 pub struct EventHub {
     inner: Arc<(Mutex<HubInner>, Condvar)>,
@@ -237,6 +241,11 @@ pub struct EventHub {
 impl EventHub {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        let (lock, _) = &*self.inner;
+        lock.lock().expect("event hub poisoned").next_seq
     }
 
     pub fn push_event(&self, event: HarnessEvent) {
@@ -250,35 +259,57 @@ impl EventHub {
             // Do not duplicate large raw PCM arrays into the JSON SSE stream.
             return;
         }
-        guard.events.push_back(event);
-        while guard.events.len() > 256 {
+        if let HarnessEvent::DiffUpdated { path, unified_diff } = &event {
+            guard.diffs.insert(path.clone(), unified_diff.clone());
+        }
+        let seq = guard.next_seq;
+        guard.next_seq += 1;
+        guard.events.push_back((seq, event));
+        while guard.events.len() > 512 {
             guard.events.pop_front();
         }
         cvar.notify_all();
     }
 
-    pub fn drain_sse(&self) -> String {
+    pub fn get_diff(&self, path: &str) -> Option<String> {
         let (lock, _) = &*self.inner;
-        let mut guard = lock.lock().expect("event hub poisoned");
+        lock.lock().expect("event hub poisoned").diffs.get(path).cloned()
+    }
+
+    /// Reads all events with sequence >= `cursor` without destroying them for other clients.
+    pub fn read_sse_from(&self, cursor: &mut u64) -> String {
+        let (lock, _) = &*self.inner;
+        let guard = lock.lock().expect("event hub poisoned");
         let mut out = String::new();
-        while let Some(ev) = guard.events.pop_front() {
-            out.push_str(&format_sse_event(&ev));
+        for (seq, ev) in &guard.events {
+            if *seq >= *cursor {
+                out.push_str(&format_sse_event_with_id(*seq, ev));
+                *cursor = seq + 1;
+            }
         }
         out
     }
 
-    pub fn wait_sse(&self, timeout: Duration) -> String {
+    pub fn drain_sse(&self) -> String {
+        let mut cursor = 0u64;
+        self.read_sse_from(&mut cursor)
+    }
+
+    pub fn wait_sse_from(&self, cursor: &mut u64, timeout: Duration) -> String {
         let (lock, cvar) = &*self.inner;
         let mut guard = lock.lock().expect("event hub poisoned");
-        if guard.events.is_empty() {
+        if guard.events.back().is_none_or(|(seq, _)| *seq < *cursor) {
             let (g, _) = cvar
                 .wait_timeout(guard, timeout)
                 .expect("event hub poisoned");
             guard = g;
         }
         let mut out = String::new();
-        while let Some(ev) = guard.events.pop_front() {
-            out.push_str(&format_sse_event(&ev));
+        for (seq, ev) in &guard.events {
+            if *seq >= *cursor {
+                out.push_str(&format_sse_event_with_id(*seq, ev));
+                *cursor = seq + 1;
+            }
         }
         out
     }
@@ -299,9 +330,10 @@ impl EventHub {
     }
 }
 
-/// Streaming `Read` adapter that keeps `GET /api/events` open as a persistent SSE stream.
+/// Streaming `Read` adapter that keeps `GET /api/events` open as a persistent broadcast SSE stream.
 struct SseStreamReader {
     hub: EventHub,
+    cursor: u64,
     pending: Vec<u8>,
     offset: usize,
 }
@@ -309,7 +341,7 @@ struct SseStreamReader {
 impl Read for SseStreamReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.offset >= self.pending.len() {
-            let chunk = self.hub.wait_sse(Duration::from_secs(15));
+            let chunk = self.hub.wait_sse_from(&mut self.cursor, Duration::from_secs(15));
             self.pending = if chunk.is_empty() {
                 b": keep-alive\n\n".to_vec()
             } else {
@@ -342,6 +374,11 @@ pub fn health_payload(cfg: &Config) -> HealthPayload {
 pub fn format_sse_event(event: &HarnessEvent) -> String {
     let payload = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_string());
     format!("data: {payload}\n\n")
+}
+
+pub fn format_sse_event_with_id(seq: u64, event: &HarnessEvent) -> String {
+    let payload = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_string());
+    format!("id: {seq}\ndata: {payload}\n\n")
 }
 
 fn generate_session_token() -> String {
@@ -481,9 +518,40 @@ pub fn serve_blocking(
                 );
                 let _ = req.respond(resp);
             }
+            ("GET", "/api/diff") => {
+                let path = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("path="))
+                    .unwrap_or("");
+                match hub.get_diff(path) {
+                    Some(d) => {
+                        let resp = tiny_http::Response::from_string(d).with_header(
+                            tiny_http::Header::from_bytes(
+                                &b"Content-Type"[..],
+                                &b"text/plain; charset=utf-8"[..],
+                            )
+                            .unwrap(),
+                        );
+                        let _ = req.respond(resp);
+                    }
+                    None => {
+                        let _ = req.respond(
+                            tiny_http::Response::from_string("diff not found").with_status_code(404),
+                        );
+                    }
+                }
+            }
             ("GET", "/api/events") => {
+                let start_cursor = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("Last-Event-ID"))
+                    .and_then(|h| h.value.as_str().parse::<u64>().ok())
+                    .map(|id| id.saturating_add(1))
+                    .unwrap_or(0);
                 let reader = SseStreamReader {
                     hub: hub.clone(),
+                    cursor: start_cursor,
                     pending: Vec::new(),
                     offset: 0,
                 };
@@ -616,6 +684,13 @@ mod tests {
         assert!(sse.contains("token_delta"));
         assert!(!sse.contains("audio_chunk"));
         assert_eq!(hub.drain_pcm_le_bytes().len(), 4);
+
+        // Broadcast: two independent SSE clients each receive every event.
+        let mut c1 = 0u64;
+        let mut c2 = 0u64;
+        assert!(hub.read_sse_from(&mut c1).contains("token_delta"));
+        assert!(hub.read_sse_from(&mut c2).contains("token_delta"));
+        assert!(hub.read_sse_from(&mut c1).is_empty());
         assert!(is_loopback_origin("http://127.0.0.1:7878"));
         assert!(is_loopback_origin("http://localhost:7878"));
         assert!(!is_loopback_origin("http://localhost.evil.com"));
