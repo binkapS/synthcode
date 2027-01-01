@@ -62,16 +62,82 @@ pub fn download_file(
     Ok(dest.to_path_buf())
 }
 
-/// Downloads a cataloged voice embedding (`.safetensors`) from `gradium/phonon-voices`.
+/// Entry in `gradium/phonon-voices/voices.jsonl`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct CatalogManifestEntry {
+    pub name: String,
+    pub filename: String,
+    #[serde(default)]
+    pub voice_id: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Parses `voices.jsonl` content and resolves a voice by case-insensitive `name` or exact `voice_id`.
+pub fn resolve_voice_in_manifest(jsonl: &str, query: &str) -> Option<CatalogManifestEntry> {
+    let q_lower = query.trim().to_ascii_lowercase();
+    for line in jsonl.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<CatalogManifestEntry>(trimmed) else {
+            continue;
+        };
+        if entry.name.to_ascii_lowercase() == q_lower
+            || entry.voice_id.as_deref() == Some(query)
+        {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+/// Downloads a cataloged voice embedding (`.safetensors`) from `gradium/phonon-voices`
+/// by first fetching/reading `voices.jsonl` to resolve the exact relative path.
 pub fn download_phonon_voice(
     paths: &VoicePaths,
     voice_id: &str,
     offline: bool,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<PathBuf, CacheError> {
-    let filename = format!("{voice_id}.safetensors");
-    let url = hf_resolve_url(PHONON_VOICES_REPO, &filename);
-    let dest = paths.voices_dir.join(filename);
+    fs::create_dir_all(&paths.voices_dir)?;
+    let manifest_path = paths.voices_dir.join("voices.jsonl");
+    if !manifest_path.exists() {
+        let manifest_url = hf_resolve_url(PHONON_VOICES_REPO, "voices.jsonl");
+        download_file(&manifest_url, &manifest_path, offline, None, on_progress)?;
+    }
+
+    let jsonl = fs::read_to_string(&manifest_path)?;
+    let entry = resolve_voice_in_manifest(&jsonl, voice_id).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("voice '{voice_id}' not found in voices.jsonl"),
+        )
+    })?;
+
+    // Reject path traversal inside manifest filename.
+    let rel = &entry.filename;
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.split('/').any(|p| p.is_empty() || p == "." || p == "..")
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid voice filename '{rel}' in voices.jsonl"),
+        )
+        .into());
+    }
+
+    let url = hf_resolve_url(PHONON_VOICES_REPO, rel);
+    let local_name = Path::new(rel)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("voice.safetensors");
+    let dest = paths.voices_dir.join(local_name);
     download_file(&url, &dest, offline, None, on_progress)
 }
 

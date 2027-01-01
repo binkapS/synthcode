@@ -206,11 +206,14 @@ mod tests {
             }
         }
 
-        let url = download::hf_resolve_url("gradium/phonon-voices", "Zoey.safetensors");
+        let url = download::hf_resolve_url("gradium/phonon-voices", "voices.jsonl");
         assert_eq!(
             url,
-            "https://huggingface.co/gradium/phonon-voices/resolve/main/Zoey.safetensors"
+            "https://huggingface.co/gradium/phonon-voices/resolve/main/voices.jsonl"
         );
+        let manifest = r#"{"name":"Zoey","filename":"en/zoey.safetensors","voice_id":"zoey-en"}"#;
+        let found = download::resolve_voice_in_manifest(manifest, "zoey").unwrap();
+        assert_eq!(found.filename, "en/zoey.safetensors");
 
         let w = worker::TtsWorker::spawn(Box::new(MockTts), BargeInController::new());
         w.speak("build ok", VoiceSpec::default());

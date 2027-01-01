@@ -8,9 +8,11 @@ license.workspace = true
 default = []
 # Enable native GPU-accelerated GPUI desktop window (`gpui` 0.3.0).
 gpui-native = ["dep:gpui"]
+gpui-kit = ["dep:gpui-kit"]
 
 [dependencies]
 synthcode-channels = { workspace = true }
 synthcode-config = { workspace = true }
 synthcode-voice = { workspace = true }
 gpui = { version = "0.3.0", optional = true }
+gpui-kit = { version = "1.2.0", optional = true }

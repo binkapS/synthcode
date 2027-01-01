@@ -10,11 +10,18 @@ default = []
 phonon-native = ["dep:ptts"]
 # Placeholder feature for Moonshine ONNX Runtime STT (`moonshine-rs` / `ort`).
 voice-stt = []
+cpal = ["dep:cpal"]
+ort = ["dep:ort"]
+moonshine-rs = ["dep:moonshine-rs"]
 
 [dependencies]
 synthcode-config = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 sha2 = "0.10.9"
 ureq = { workspace = true }
 ptts = { version = "0.4.2", optional = true }
+cpal = { version = "0.18.2", optional = true }
+ort = { version = "2.0.0-rc.15", optional = true }
+moonshine-rs = { version = "0.2.9", optional = true }
