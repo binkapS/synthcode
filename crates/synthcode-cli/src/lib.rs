@@ -15,6 +15,8 @@ USAGE:
   synthcode [OPTIONS] [PROMPT...]
   synthcode sessions
   synthcode resume <SESSION_ID>
+  synthcode tui
+  synthcode gui
   synthcode serve [--bind 127.0.0.1:7878]
   synthcode config
   synthcode voice list [--group us|uk|character|custom] [--query <TEXT>]
@@ -95,6 +97,48 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 }
             }
             return Ok(0);
+        }
+        "tui" => {
+            #[cfg(feature = "tui")]
+            {
+                let resolved = cfg.resolve_provider(provider.as_deref(), model.as_deref())?;
+                let mut state = synthcode_tui::TuiState::new(
+                    workspace.display().to_string(),
+                    resolved.id,
+                    resolved.model,
+                );
+                state.mode = cfg.permission_mode;
+                state.active_voice = cfg.voice.default_voice.clone();
+                let (fe, _core) = synthcode_channels::in_proc_channel();
+                synthcode_tui::terminal_ui::run_interactive(&mut state, &fe)?;
+                return Ok(0);
+            }
+            #[cfg(not(feature = "tui"))]
+            {
+                eprintln!("tui requires Cargo feature 'tui' (run with: cargo run --features tui -- tui)");
+                return Ok(1);
+            }
+        }
+        "gui" => {
+            #[cfg(feature = "gui")]
+            {
+                let resolved = cfg.resolve_provider(provider.as_deref(), model.as_deref())?;
+                let mut state = synthcode_gui::GuiWorkbenchState::new(
+                    workspace.display().to_string(),
+                    resolved.id,
+                    resolved.model,
+                );
+                state.mode = cfg.permission_mode;
+                state.active_voice = cfg.voice.default_voice.clone();
+                state.stt_model = cfg.voice.stt_model.clone();
+                synthcode_gui::gpui_app::launch_workbench(state);
+                return Ok(0);
+            }
+            #[cfg(not(feature = "gui"))]
+            {
+                eprintln!("gui requires Cargo feature 'gui' (run with: cargo run --features gui -- gui)");
+                return Ok(1);
+            }
         }
         "serve" => {
             #[cfg(feature = "webui")]

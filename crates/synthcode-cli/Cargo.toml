@@ -6,7 +6,9 @@ license.workspace = true
 
 [features]
 default = []
+tui = ["dep:synthcode-tui", "synthcode-tui/terminal"]
 webui = ["dep:synthcode-webui"]
+gui = ["dep:synthcode-gui", "synthcode-gui/gpui-kit"]
 phonon-native = ["synthcode-voice/phonon-native"]
 moonshine-rs = ["synthcode-voice/moonshine-rs"]
 cpal = ["synthcode-voice/cpal"]
@@ -17,6 +19,8 @@ synthcode-channels = { workspace = true }
 synthcode-tools = { workspace = true }
 synthcode-core = { workspace = true }
 synthcode-voice = { workspace = true }
+synthcode-tui = { workspace = true, optional = true }
 synthcode-webui = { workspace = true, optional = true }
+synthcode-gui = { workspace = true, optional = true }
 pico-args = { workspace = true }
 serde_json = { workspace = true }
