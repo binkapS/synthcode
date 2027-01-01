@@ -228,6 +228,9 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                             for cmd in next {
                                 match cmd {
                                     synthcode_channels::HarnessCommand::SubmitPrompt { text, attachments, mode } => {
+                                        // Per-prompt mode override: apply for this turn only, then
+                                        // restore so a one-off override does not leak into later turns.
+                                        let saved_mode = harness.mode;
                                         if let Some(m) = mode {
                                             harness.mode = match m {
                                                 synthcode_channels::Mode::ReadOnly => PermissionMode::ReadOnly,
@@ -283,6 +286,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                                                 false
                                             },
                                         );
+                                        harness.mode = saved_mode;
                                     }
                                     synthcode_channels::HarnessCommand::CancelTurn => {
                                         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -818,6 +822,8 @@ fn spawn_harness_worker(
             while let Ok(cmd) = q_rx.recv() {
                 match cmd {
                     synthcode_channels::HarnessCommand::SubmitPrompt { text, attachments, mode } => {
+                        // Per-prompt mode override: apply for this turn only, then restore.
+                        let saved_mode = harness.mode;
                         if let Some(m) = mode {
                             harness.mode = match m {
                                 synthcode_channels::Mode::ReadOnly => PermissionMode::ReadOnly,
@@ -886,6 +892,7 @@ fn spawn_harness_worker(
                                 break;
                             }
                         }
+                        harness.mode = saved_mode;
                     }
                     synthcode_channels::HarnessCommand::CancelTurn => {
                         cancel.store(true, std::sync::atomic::Ordering::Relaxed);

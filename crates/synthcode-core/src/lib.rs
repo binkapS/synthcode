@@ -109,6 +109,14 @@ pub fn compact_chat_messages(messages: &mut Vec<ChatMessage>, max_chars: usize) 
             while i < messages.len() && matches!(messages[i].role, provider::Role::Tool) {
                 i += 1;
             }
+            // Safety invariant: tool_results are appended contiguously after their
+            // assistant tool_use message. A Role::User inside a tool-result run would
+            // orphan the tail tool result after a group drop.
+            debug_assert!(
+                i.saturating_sub(start) > 1
+                    || messages[start].tool_calls.is_empty(),
+                "tool-result run must be contiguous after its assistant tool_use"
+            );
             groups.push((start, i));
             continue;
         }
@@ -540,8 +548,30 @@ impl Harness {
         }
 
         let is_mcp = name.starts_with("mcp__");
+        // Permission check for mutating tools. MCP tools are classified per-tool
+        // (not blanket) so read-only MCP tools don't get over-blocked; unknown MCP
+        // tools still default to mutating via the heuristic's safe fallback.
+        let mcp_mutating = if is_mcp {
+            #[cfg(feature = "mcp")]
+            {
+                self.mcp_tools
+                    .iter()
+                    .find(|(_, _, s)| s.name == name)
+                    .map(|(_, _, s)| {
+                        synthcode_mcp::is_mutating_tool_name_desc(&s.name, &s.description)
+                    })
+                    .unwrap_or(true)
+            }
+            #[cfg(not(feature = "mcp"))]
+            {
+                true
+            }
+        } else {
+            false
+        };
+        let needs_gate = is_mutating_tool(name) || mcp_mutating;
         // Permission check for mutating and MCP tools
-        if is_mutating_tool(name) || is_mcp {
+        if needs_gate {
             match self.mode {
                 PermissionMode::ReadOnly => {
                     on_event(HarnessEvent::ToolCompleted {
@@ -570,7 +600,28 @@ impl Harness {
                     }
                 }
                 PermissionMode::AutoEdit => {
-                    if name == "run_command" || is_mcp {
+                    // Auto-edit auto-applies ordinary file edits but still asks before
+                    // shell commands and before *mutating* MCP tools. Read-only MCP
+                    // tools are NOT blanket-gated here — consistent with the gate above.
+                    let mcp_needs_ask = if is_mcp {
+                        #[cfg(feature = "mcp")]
+                        {
+                            self.mcp_tools
+                                .iter()
+                                .find(|(_, _, s)| s.name == name)
+                                .map(|(_, _, s)| {
+                                    synthcode_mcp::is_mutating_tool_name_desc(&s.name, &s.description)
+                                })
+                                .unwrap_or(true)
+                        }
+                        #[cfg(not(feature = "mcp"))]
+                        {
+                            true
+                        }
+                    } else {
+                        false
+                    };
+                    if name == "run_command" || mcp_needs_ask {
                         let preview = redact_secrets(&args.to_string());
                         on_event(HarnessEvent::ApprovalRequired {
                             call_id: call_id.to_string(),

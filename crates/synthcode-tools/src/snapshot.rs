@@ -212,12 +212,31 @@ pub fn create_git_worktree(
 }
 
 pub fn remove_git_worktree(repo_root: &Path, worktree_dir: &Path) -> Result<(), SnapshotError> {
-    let output = Command::new("git")
-        .current_dir(repo_root)
-        .args(["worktree", "remove", "--force"])
-        .arg(worktree_dir)
-        .output()
-        .map_err(|e| SnapshotError::Worktree(e.to_string()))?;
+    // Force-removal: use ONLY when the caller has already verified the worktree is clean
+    // (see `is_worktree_clean` in subagents). The non-force variant below exists so the
+    // "clean" invariant stays explicit at the call site instead of hidden behind --force.
+    remove_git_worktree_impl(repo_root, worktree_dir, true)
+}
+
+/// Removes a worktree without `--force`, so any uncommitted work inside it is an error
+/// rather than silently discarded. Prefer this when you have not already proven the worktree
+/// is clean.
+pub fn remove_git_worktree_if_clean(repo_root: &Path, worktree_dir: &Path) -> Result<(), SnapshotError> {
+    remove_git_worktree_impl(repo_root, worktree_dir, false)
+}
+
+fn remove_git_worktree_impl(
+    repo_root: &Path,
+    worktree_dir: &Path,
+    force: bool,
+) -> Result<(), SnapshotError> {
+    let mut git = Command::new("git");
+    git.current_dir(repo_root).arg("worktree").arg("remove");
+    if force {
+        git.arg("--force");
+    }
+    git.arg(worktree_dir);
+    let output = git.output().map_err(|e| SnapshotError::Worktree(e.to_string()))?;
 
     if !output.status.success() {
         return Err(SnapshotError::Worktree(

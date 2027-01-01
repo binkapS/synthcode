@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use synthcode_config::{PermissionMode, SubagentConfig};
-use synthcode_tools::snapshot::{create_git_worktree, remove_git_worktree};
+use synthcode_tools::snapshot::{create_git_worktree, remove_git_worktree_if_clean};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -98,7 +98,9 @@ impl SubagentManager {
                 if let Some(wt) = rec.worktree_path.clone() {
                     if is_worktree_clean(&wt) {
                         // Child has finished (we got its completion message), so removal is safe.
-                        if remove_git_worktree(repo_root, &wt).is_ok() {
+                        // Non-force variant: uncommitted work would now surface as an error
+                        // instead of being silently discarded.
+                        if remove_git_worktree_if_clean(repo_root, &wt).is_ok() {
                             rec.worktree_path = None;
                             if was_running {
                                 rec.summary = summary;
@@ -265,7 +267,7 @@ impl SubagentManager {
             rec.status = SubagentStatus::Completed;
             rec.touched_files = touched_files;
             if let Some(wt) = rec.worktree_path.clone() {
-                if is_worktree_clean(&wt) && remove_git_worktree(repo_root, &wt).is_ok() {
+                if is_worktree_clean(&wt) && remove_git_worktree_if_clean(repo_root, &wt).is_ok() {
                     rec.worktree_path = None;
                     rec.summary = summary;
                 } else {

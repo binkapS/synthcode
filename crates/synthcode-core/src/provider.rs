@@ -285,6 +285,16 @@ impl LlmProvider for OpenAiCompatProvider {
             let reader = BufReader::new(resp.into_reader());
             return read_openai_sse_stream(&self.id, reader, cancel, deadline, on_event);
         }
+        // Honor cancel/deadline before the blocking non-SSE read as well.
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ProviderError::Cancelled);
+        }
+        if Instant::now() > deadline {
+            return Err(ProviderError::Http {
+                provider: self.id.clone(),
+                message: format!("request deadline exceeded ({REQUEST_DEADLINE_SECS}s)"),
+            });
+        }
         let data: Value = resp.into_json().map_err(|e| ProviderError::Parse {
             provider: self.id.clone(),
             message: e.to_string(),
@@ -664,6 +674,16 @@ impl LlmProvider for AnthropicProvider {
         if is_sse {
             let reader = BufReader::new(resp.into_reader());
             return read_anthropic_sse_stream(&self.id, reader, cancel, deadline, on_event);
+        }
+        // Honor cancel/deadline before the blocking non-SSE read as well.
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ProviderError::Cancelled);
+        }
+        if Instant::now() > deadline {
+            return Err(ProviderError::Http {
+                provider: self.id.clone(),
+                message: format!("request deadline exceeded ({REQUEST_DEADLINE_SECS}s)"),
+            });
         }
         let data: Value = resp.into_json().map_err(|e| ProviderError::Parse {
             provider: self.id.clone(),
