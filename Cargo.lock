@@ -7691,6 +7691,7 @@ dependencies = [
  "synthcode-core",
  "synthcode-tools",
  "synthcode-voice",
+ "synthcode-webui",
 ]
 
 [[package]]

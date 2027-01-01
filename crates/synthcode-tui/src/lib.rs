@@ -189,16 +189,21 @@ impl TuiState {
 pub mod terminal_ui {
     use super::TuiState;
     use crossterm::event::{self, Event, KeyCode, KeyModifiers};
-    use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
     use crossterm::execute;
+    use crossterm::terminal::{
+        EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    };
     use ratatui::Terminal;
     use ratatui::backend::CrosstermBackend;
     use ratatui::layout::{Constraint, Direction, Layout};
     use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
     use std::io;
     use std::time::Duration;
+    use synthcode_channels::{ApprovalDecision, FrontendHandle, HarnessCommand, UndoScope};
 
-    pub fn render_once(state: &TuiState) -> io::Result<()> {
+    /// Runs the interactive TUI loop over a `FrontendHandle`, draining core events
+    /// and dispatching keyboard commands (`Enter`, `Ctrl+D`, `Ctrl+M`, `Ctrl+U`, `y/n/a`, `Esc`).
+    pub fn run_interactive(state: &mut TuiState, handle: &FrontendHandle) -> io::Result<()> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen)?;
@@ -206,6 +211,10 @@ pub mod terminal_ui {
         let mut terminal = Terminal::new(backend)?;
 
         loop {
+            while let Ok(evt) = handle.event_rx.try_recv() {
+                state.apply_event(&evt);
+            }
+
             terminal.draw(|f| {
                 let chunks = Layout::default()
                     .direction(Direction::Vertical)
@@ -213,6 +222,7 @@ pub mod terminal_ui {
                         Constraint::Length(3),
                         Constraint::Min(8),
                         Constraint::Length(3),
+                        Constraint::Length(2),
                     ])
                     .split(f.area());
 
@@ -230,33 +240,110 @@ pub mod terminal_ui {
                     chunks[0],
                 );
 
-                let body_text = state
-                    .timeline
-                    .iter()
-                    .map(|item| item.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let body_text = if state.show_diff && !state.diffs.is_empty() {
+                    state
+                        .diffs
+                        .iter()
+                        .map(|(p, d)| format!("--- {p} ---\n{d}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    state
+                        .timeline
+                        .iter()
+                        .map(|item| item.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                let title = if state.show_diff { "Diffs" } else { "Timeline" };
                 f.render_widget(
                     Paragraph::new(body_text)
                         .wrap(Wrap { trim: false })
-                        .block(Block::default().title("Timeline").borders(Borders::ALL)),
+                        .block(Block::default().title(title).borders(Borders::ALL)),
                     chunks[1],
                 );
 
                 f.render_widget(
-                    Paragraph::new(state.status_line.as_str())
-                        .block(Block::default().title("Status").borders(Borders::ALL)),
+                    Paragraph::new(state.input.as_str())
+                        .block(Block::default().title("Prompt").borders(Borders::ALL)),
                     chunks[2],
                 );
+
+                f.render_widget(Paragraph::new(state.status_line.as_str()), chunks[3]);
             })?;
 
-            if event::poll(Duration::from_millis(100))?
+            if event::poll(Duration::from_millis(50))?
                 && let Event::Key(key) = event::read()?
-                && (key.code == KeyCode::Esc
-                    || (key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL)))
             {
-                break;
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                match key.code {
+                    KeyCode::Esc => {
+                        let _ = handle.cmd_tx.send(HarnessCommand::CancelTurn);
+                        let _ = handle.cmd_tx.send(HarnessCommand::StopSpeech);
+                        break;
+                    }
+                    KeyCode::Char('c') if ctrl => break,
+                    KeyCode::Char('d') if ctrl => state.toggle_diff(),
+                    KeyCode::Char('m') if ctrl => {
+                        state.toggle_mute();
+                        let _ = handle.cmd_tx.send(HarnessCommand::SetVoice {
+                            enabled: !state.voice_muted,
+                            voice_id: Some(state.active_voice.clone()),
+                            muted: state.voice_muted,
+                            rate: None,
+                        });
+                    }
+                    KeyCode::Char('u') if ctrl => {
+                        let _ = handle.cmd_tx.send(HarnessCommand::Undo {
+                            scope: UndoScope::LastEdit,
+                        });
+                    }
+                    KeyCode::Char('y') if state.pending_approval.is_some() => {
+                        if let Some(p) = state.clear_approval() {
+                            let _ = handle.cmd_tx.send(HarnessCommand::ApproveToolCall {
+                                call_id: p.call_id,
+                                decision: ApprovalDecision::AllowOnce,
+                            });
+                        }
+                    }
+                    KeyCode::Char('a') if state.pending_approval.is_some() => {
+                        if let Some(p) = state.clear_approval() {
+                            let _ = handle.cmd_tx.send(HarnessCommand::ApproveToolCall {
+                                call_id: p.call_id,
+                                decision: ApprovalDecision::AllowSession,
+                            });
+                        }
+                    }
+                    KeyCode::Char('n') if state.pending_approval.is_some() => {
+                        if let Some(p) = state.clear_approval() {
+                            let _ = handle.cmd_tx.send(HarnessCommand::ApproveToolCall {
+                                call_id: p.call_id,
+                                decision: ApprovalDecision::Deny {
+                                    reason: "denied in TUI".to_string(),
+                                },
+                            });
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        state.input.pop();
+                    }
+                    KeyCode::Enter => {
+                        let text = std::mem::take(&mut state.input);
+                        if !text.trim().is_empty() {
+                            state.timeline.push(super::TimelineItem {
+                                kind: "user".to_string(),
+                                text: format!("> {text}"),
+                            });
+                            let _ = handle.cmd_tx.send(HarnessCommand::SubmitPrompt {
+                                text,
+                                attachments: Vec::new(),
+                                mode: None,
+                            });
+                        }
+                    }
+                    KeyCode::Char(ch) if !ctrl => state.input.push(ch),
+                    _ => {}
+                }
             }
         }
 
@@ -264,6 +351,11 @@ pub mod terminal_ui {
         execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
         terminal.show_cursor()?;
         Ok(())
+    }
+
+    pub fn render_once(state: &mut TuiState) -> io::Result<()> {
+        let (fe, _core) = synthcode_channels::in_proc_channel();
+        run_interactive(state, &fe)
     }
 }
 

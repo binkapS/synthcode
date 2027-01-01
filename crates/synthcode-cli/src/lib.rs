@@ -15,10 +15,13 @@ USAGE:
   synthcode [OPTIONS] [PROMPT...]
   synthcode sessions
   synthcode resume <SESSION_ID>
+  synthcode serve [--bind 127.0.0.1:7878]
   synthcode config
   synthcode voice list [--group us|uk|character|custom] [--query <TEXT>]
   synthcode voice info
   synthcode voice download [--voice <NAME>]
+  synthcode voice test [--voice <NAME>] [--out <PATH>] <TEXT...>
+  synthcode voice listen
   synthcode voice normalize <TEXT...>
 
 OPTIONS:
@@ -59,6 +62,10 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let group: Option<String> = pargs.opt_value_from_str("--group")?;
     let query: Option<String> = pargs.opt_value_from_str("--query")?;
     let voice_name: Option<String> = pargs.opt_value_from_str("--voice")?;
+    let out_path: Option<PathBuf> = pargs.opt_value_from_str("--out")?;
+    let bind_addr: String = pargs
+        .opt_value_from_str("--bind")?
+        .unwrap_or_else(|| "127.0.0.1:7878".to_string());
     let max_steps: usize = pargs.opt_value_from_str("--max-steps")?.unwrap_or(16);
 
     let rest = pargs.finish();
@@ -87,6 +94,78 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 }
             }
             return Ok(0);
+        }
+        "serve" => {
+            #[cfg(feature = "webui")]
+            {
+                let hub = synthcode_webui::EventHub::new();
+                let cmd_queue: std::sync::Arc<
+                    std::sync::Mutex<Vec<synthcode_channels::HarnessCommand>>,
+                > = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+                let worker_queue = std::sync::Arc::clone(&cmd_queue);
+                let worker_hub = hub.clone();
+                let worker_cfg = cfg.clone();
+                let worker_ws = workspace.clone();
+                let worker_provider = provider.clone();
+                let worker_model = model.clone();
+
+                std::thread::Builder::new()
+                    .name("synthcode-serve-core".to_string())
+                    .spawn(move || {
+                        let Ok(mut harness) = Harness::new(
+                            worker_cfg,
+                            worker_ws,
+                            worker_provider.as_deref(),
+                            worker_model.as_deref(),
+                        ) else {
+                            return;
+                        };
+                        let cancel = AtomicBool::new(false);
+                        loop {
+                            let next = worker_queue.lock().expect("cmd queue").drain(..).collect::<Vec<_>>();
+                            if next.is_empty() {
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                                continue;
+                            }
+                            for cmd in next {
+                                match cmd {
+                                    synthcode_channels::HarnessCommand::SubmitPrompt { text, .. } => {
+                                        cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+                                        harness.run_turn(
+                                            &text,
+                                            &cancel,
+                                            max_steps,
+                                            &mut |evt| worker_hub.push_event(evt),
+                                            &mut |_, _, _| false,
+                                        );
+                                    }
+                                    synthcode_channels::HarnessCommand::CancelTurn => {
+                                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    synthcode_channels::HarnessCommand::SelectVoice { voice_id } => {
+                                        worker_hub.push_event(HarnessEvent::VoiceState {
+                                            status: synthcode_channels::VoiceStatus::Idle,
+                                            voice_id: Some(voice_id),
+                                            progress: None,
+                                        });
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    })?;
+
+                eprintln!("synthcode WebUI listening on http://{bind_addr}");
+                synthcode_webui::serve_blocking(&bind_addr, cfg, hub, cmd_queue)?;
+                return Ok(0);
+            }
+            #[cfg(not(feature = "webui"))]
+            {
+                let _ = bind_addr;
+                eprintln!("serve requires Cargo feature 'webui' (run with: cargo run --features webui -- serve)");
+                return Ok(1);
+            }
         }
         "voice" => {
             let sub = rest.get(1).map(|s| s.to_string_lossy()).unwrap_or_default();
@@ -136,6 +215,77 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                         },
                     )?;
                     eprintln!("\nDownloaded voice to {}", vpath.display());
+                }
+                "test" => {
+                    let target_voice = voice_name
+                        .as_deref()
+                        .unwrap_or(&cfg.voice.default_voice);
+                    let raw = rest[2..]
+                        .iter()
+                        .map(|s| s.to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let text = if raw.trim().is_empty() {
+                        "Build succeeded, all tests pass.".to_string()
+                    } else {
+                        normalize_for_speech(&raw, cfg.voice.verbosity)
+                    };
+                    #[cfg(feature = "phonon-native")]
+                    {
+                        use synthcode_voice::{TtsEngine, VoiceSpec, audio::write_wav_pcm16, phonon::PhononNativeEngine};
+                        let engine = PhononNativeEngine::load(&paths, target_voice)?;
+                        let cancel = AtomicBool::new(false);
+                        let mut samples = Vec::new();
+                        let sr = engine.sample_rate();
+                        engine.synthesize_stream(
+                            &text,
+                            &VoiceSpec {
+                                voice_id: target_voice.to_string(),
+                                rate: 1.0,
+                            },
+                            &cancel,
+                            &mut |chunk| {
+                                samples.extend(chunk.samples);
+                                Ok(())
+                            },
+                        )?;
+                        let dest = out_path.unwrap_or_else(|| {
+                            std::env::temp_dir().join("synthcode_voice_test.wav")
+                        });
+                        write_wav_pcm16(&dest, sr, &samples)?;
+                        println!("Wrote {} samples ({sr} Hz) to {}", samples.len(), dest.display());
+                    }
+                    #[cfg(not(feature = "phonon-native"))]
+                    {
+                        let _ = (target_voice, text, out_path);
+                        eprintln!("voice test requires feature 'phonon-native' (cargo run -p synthcode-cli --features phonon-native ... or cargo run --features voice -- voice test ...)");
+                        return Ok(1);
+                    }
+                }
+                "listen" => {
+                    #[cfg(feature = "cpal")]
+                    {
+                        let (out_dev, in_dev) = synthcode_voice::audio_io::describe_default_devices()?;
+                        println!("output_device: {out_dev}");
+                        println!(
+                            "input_device: {}",
+                            in_dev.as_deref().unwrap_or("(none)")
+                        );
+                    }
+                    #[cfg(feature = "moonshine-rs")]
+                    {
+                        let model_dir = paths.moonshine_preset_dir(&cfg.voice.stt_model);
+                        let _engine = synthcode_voice::moonshine::MoonshineSttEngine::load(
+                            &model_dir,
+                            &cfg.voice.stt_model,
+                        )?;
+                        println!("Loaded Moonshine ({}) from {}", cfg.voice.stt_model, model_dir.display());
+                    }
+                    #[cfg(not(any(feature = "cpal", feature = "moonshine-rs")))]
+                    {
+                        eprintln!("voice listen requires features 'moonshine-rs' and/or 'cpal' (Linux needs libasound2-dev for cpal).");
+                        return Ok(1);
+                    }
                 }
                 "normalize" => {
                     let raw = rest[2..]

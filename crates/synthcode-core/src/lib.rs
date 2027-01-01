@@ -354,6 +354,56 @@ mod tests {
     }
 
     #[test]
+    fn parses_openai_and_anthropic_sse_streams() {
+        let openai_sse = "\
+data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\
+data: {\"choices\":[{\"delta\":{\"content\":\"lo\",\"tool_calls\":[{\"index\":0,\"id\":\"call_7\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\
+data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.rs\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3}}\n\
+data: [DONE]\n";
+        let mut deltas = Vec::new();
+        let cancel = AtomicBool::new(false);
+        let res = provider::read_openai_sse_stream(
+            "openai",
+            std::io::Cursor::new(openai_sse),
+            &cancel,
+            &mut |e| {
+                let ProviderEvent::TextDelta(t) = e;
+                deltas.push(t);
+            },
+        )
+        .unwrap();
+        assert_eq!(deltas, vec!["Hel", "lo"]);
+        assert_eq!(res.text, "Hello");
+        assert_eq!(res.tool_calls.len(), 1);
+        assert_eq!(res.tool_calls[0].arguments["path"], "a.rs");
+        assert_eq!(res.prompt_tokens, 5);
+
+        let anthropic_sse = "\
+data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9}}}\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_2\",\"name\":\"list_dir\"}}\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\".\\\"}\"}}\n\
+data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Done.\"}}\n\
+data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n\
+data: {\"type\":\"message_stop\"}\n";
+        let mut a_deltas = Vec::new();
+        let a_res = provider::read_anthropic_sse_stream(
+            "anthropic",
+            std::io::Cursor::new(anthropic_sse),
+            &cancel,
+            &mut |e| {
+                let ProviderEvent::TextDelta(t) = e;
+                a_deltas.push(t);
+            },
+        )
+        .unwrap();
+        assert_eq!(a_deltas, vec!["Done."]);
+        assert_eq!(a_res.tool_calls[0].name, "list_dir");
+        assert_eq!(a_res.tool_calls[0].arguments["path"], ".");
+        assert_eq!(a_res.prompt_tokens, 9);
+        assert_eq!(a_res.completion_tokens, 4);
+    }
+
+    #[test]
     fn subagent_caps_permissions_and_depth() {
         let mut cfg = synthcode_config::SubagentConfig::default();
         cfg.max_depth = 1;
