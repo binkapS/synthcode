@@ -9,7 +9,7 @@
 
 use serde::Serialize;
 use std::collections::VecDeque;
-use std::io::{self, Read};
+use std::io::Read;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use synthcode_channels::{HarnessCommand, HarnessEvent};
@@ -1021,60 +1021,6 @@ impl EventHub {
     }
 }
 
-/// Streaming `Read` adapter that keeps `GET /api/events` open as a persistent broadcast SSE stream.
-struct SseStreamReader {
-    hub: EventHub,
-    cursor: u64,
-    pending: Vec<u8>,
-    offset: usize,
-}
-
-impl Read for SseStreamReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.offset >= self.pending.len() {
-            let chunk = self
-                .hub
-                .wait_sse_from(&mut self.cursor, Duration::from_secs(15));
-            self.pending = if chunk.is_empty() {
-                b": keep-alive\n\n".to_vec()
-            } else {
-                chunk.into_bytes()
-            };
-            self.offset = 0;
-        }
-        let n = (self.pending.len() - self.offset).min(buf.len());
-        buf[..n].copy_from_slice(&self.pending[self.offset..self.offset + n]);
-        self.offset += n;
-        Ok(n)
-    }
-}
-
-/// Streaming `Read` adapter that keeps `GET /api/audio/stream` open and emits PCM16 LE chunks.
-struct AudioStreamReader {
-    hub: EventHub,
-    pending: Vec<u8>,
-    offset: usize,
-}
-
-impl Read for AudioStreamReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.offset >= self.pending.len() {
-            loop {
-                let chunk = self.hub.wait_pcm_le_bytes(Duration::from_secs(15));
-                if !chunk.is_empty() {
-                    self.pending = chunk;
-                    self.offset = 0;
-                    break;
-                }
-                // No audio available; keep waiting so the connection stays open.
-            }
-        }
-        let n = (self.pending.len() - self.offset).min(buf.len());
-        buf[..n].copy_from_slice(&self.pending[self.offset..self.offset + n]);
-        self.offset += n;
-        Ok(n)
-    }
-}
 
 pub fn health_payload(cfg: &Config) -> HealthPayload {
     let resolved = cfg.resolve_provider(None, None).ok();
@@ -1109,14 +1055,24 @@ pub fn format_sse_event_with_id(seq: u64, event: &HarnessEvent) -> String {
 }
 
 fn generate_session_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hash, Hasher};
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    format!("sc-{nanos:x}-{:x}", std::process::id())
+    let pid = std::process::id();
+    let rs = RandomState::new();
+    let mut h = rs.build_hasher();
+    nanos.hash(&mut h);
+    pid.hash(&mut h);
+    let r = h.finish();
+    format!("sc-{nanos:x}-{r:016x}")
 }
 
 fn generate_nonce() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hash, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
@@ -1124,11 +1080,21 @@ fn generate_nonce() -> String {
         .unwrap_or_default()
         .as_nanos();
     let c = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("scn-{nanos:x}-{c:x}-{:x}", std::process::id())
+    let pid = std::process::id();
+    let rs = RandomState::new();
+    let mut h = rs.build_hasher();
+    nanos.hash(&mut h);
+    c.hash(&mut h);
+    pid.hash(&mut h);
+    let r = h.finish();
+    format!("scn-{nanos:x}-{c:x}-{r:016x}")
 }
 
 fn host_name(host: &str) -> &str {
     let h = host.trim();
+    if h == "::1" {
+        return h;
+    }
     if h.starts_with('[') {
         if let Some(end) = h.find(']') {
             return &h[..=end];
@@ -1249,6 +1215,24 @@ pub fn serve_blocking(
     )
 }
 
+fn write_chunked_frame<W: std::io::Write>(mut w: W, data: &[u8]) -> std::io::Result<()> {
+    write!(w, "{:x}\r\n", data.len())?;
+    w.write_all(data)?;
+    w.write_all(b"\r\n")?;
+    w.flush()
+}
+
+fn write_http_chunked_headers<W: std::io::Write>(
+    mut w: W,
+    content_type: &str,
+) -> std::io::Result<()> {
+    write!(
+        w,
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    )?;
+    w.flush()
+}
+
 fn serve_on(
     server: tiny_http::Server,
     bind_addr: &str,
@@ -1266,7 +1250,13 @@ fn serve_on(
 
     for mut req in server.incoming_requests() {
         let raw_url = req.url().to_string();
-        let (url, query) = raw_url.split_once('?').unwrap_or((raw_url.as_str(), ""));
+        let (url_owned, query_owned) = match raw_url.split_once('?') {
+            Some((u, q)) => (u.to_string(), q.to_string()),
+            None => (raw_url.clone(), String::new()),
+        };
+        let url = url_owned.as_str();
+        let query = query_owned.as_str();
+        let method = req.method().as_str().to_string();
 
         let host = req
             .headers()
@@ -1307,7 +1297,7 @@ fn serve_on(
             }
         }
 
-        match (req.method().as_str(), url) {
+        match (method.as_str(), url) {
             ("GET", "/") | ("GET", "/index.html") => {
                 let nonce = generate_nonce();
                 let html = render_index_html(&token, &bearer_for_html, &nonce);
@@ -1384,64 +1374,56 @@ fn serve_on(
                     .and_then(|h| h.value.as_str().parse::<u64>().ok())
                     .map(|id| id.saturating_add(1))
                     .unwrap_or(0);
-                let reader = SseStreamReader {
-                    hub: hub.clone(),
-                    cursor: start_cursor,
-                    pending: Vec::new(),
-                    offset: 0,
-                };
+                let hub2 = hub.clone();
                 let _ = std::thread::Builder::new()
                     .name("synthcode-sse-client".to_string())
                     .spawn(move || {
-                        let resp = tiny_http::Response::new(
-                            tiny_http::StatusCode(200),
-                            vec![
-                                tiny_http::Header::from_bytes(
-                                    &b"Content-Type"[..],
-                                    &b"text/event-stream"[..],
-                                )
-                                .unwrap(),
-                                tiny_http::Header::from_bytes(
-                                    &b"Cache-Control"[..],
-                                    &b"no-cache"[..],
-                                )
-                                .unwrap(),
-                            ],
-                            reader,
-                            None,
-                            None,
-                        );
-                        let _ = req.respond(resp);
+                        let mut writer = req.into_writer();
+                        if write_http_chunked_headers(&mut *writer, "text/event-stream").is_err() {
+                            return;
+                        }
+                        let mut cursor = start_cursor;
+                        loop {
+                            let chunk = hub2.wait_sse_from(&mut cursor, Duration::from_secs(15));
+                            let payload = if chunk.is_empty() {
+                                b": keep-alive\n\n".to_vec()
+                            } else {
+                                chunk.into_bytes()
+                            };
+                            if write_chunked_frame(&mut *writer, &payload).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = writer.write_all(b"0\r\n\r\n");
+                        let _ = writer.flush();
                     });
             }
             ("GET", "/api/audio/stream") => {
-                let reader = AudioStreamReader {
-                    hub: hub.clone(),
-                    pending: Vec::new(),
-                    offset: 0,
-                };
+                let hub2 = hub.clone();
                 let _ = std::thread::Builder::new()
                     .name("synthcode-audio-client".to_string())
                     .spawn(move || {
-                        let resp = tiny_http::Response::new(
-                            tiny_http::StatusCode(200),
-                            vec![
-                                tiny_http::Header::from_bytes(
-                                    &b"Content-Type"[..],
-                                    &b"audio/L16; rate=24000; channels=1"[..],
-                                )
-                                .unwrap(),
-                                tiny_http::Header::from_bytes(
-                                    &b"Cache-Control"[..],
-                                    &b"no-cache"[..],
-                                )
-                                .unwrap(),
-                            ],
-                            reader,
-                            None,
-                            None,
-                        );
-                        let _ = req.respond(resp);
+                        let mut writer = req.into_writer();
+                        if write_http_chunked_headers(
+                            &mut *writer,
+                            "audio/L16; rate=24000; channels=1",
+                        )
+                        .is_err()
+                        {
+                            return;
+                        }
+                        loop {
+                            let chunk = hub2.wait_pcm_le_bytes(Duration::from_secs(15));
+                            if chunk.is_empty() {
+                                // No audio yet; keep waiting without busy-loop.
+                                continue;
+                            }
+                            if write_chunked_frame(&mut *writer, &chunk).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = writer.write_all(b"0\r\n\r\n");
+                        let _ = writer.flush();
                     });
             }
             ("GET", "/api/voices") => {
@@ -1717,6 +1699,8 @@ mod tests {
         assert!(is_allowed_host(Some("127.0.0.1:7878"), "127.0.0.1:7878", false));
         assert!(is_allowed_host(Some("localhost:7878"), "127.0.0.1:7878", false));
         assert!(is_allowed_host(Some("[::1]:7878"), "127.0.0.1:7878", false));
+        assert!(is_allowed_host(Some("::1"), "127.0.0.1:7878", false));
+        assert!(!is_allowed_host(Some("localhost.evil.com"), "127.0.0.1:7878", false));
         assert!(!is_allowed_host(Some("evil.example.com:7878"), "127.0.0.1:7878", false));
         assert!(!is_allowed_host(Some("evil.example.com"), "127.0.0.1:7878", false));
         assert!(!is_allowed_host(None, "127.0.0.1:7878", false));
@@ -1733,9 +1717,14 @@ mod tests {
         assert!(is_allowed_host(Some("localhost:8787"), bind, true));
     }
 
-    fn spawn_test_server(
+    fn spawn_test_server_with_hub(
         bearer_token: Option<String>,
-    ) -> (String, std::thread::JoinHandle<()>, Arc<std::sync::atomic::AtomicBool>) {
+    ) -> (
+        String,
+        std::thread::JoinHandle<()>,
+        Arc<std::sync::atomic::AtomicBool>,
+        EventHub,
+    ) {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let addr = match server.server_addr() {
             tiny_http::ListenAddr::IP(sa) => sa.to_string(),
@@ -1743,6 +1732,7 @@ mod tests {
         };
         let bind_addr = addr.clone();
         let hub = EventHub::new();
+        let hub_for_server = hub.clone();
         let on_command: Arc<Mutex<Vec<HarnessCommand>>> = Arc::new(Mutex::new(Vec::new()));
         let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel_flag2 = cancel_flag.clone();
@@ -1751,13 +1741,20 @@ mod tests {
                 server,
                 &bind_addr,
                 Config::default(),
-                hub,
+                hub_for_server,
                 on_command,
                 cancel_flag2,
                 bearer_token,
             );
         });
-        (addr, handle, cancel_flag)
+        (addr, handle, cancel_flag, hub)
+    }
+
+    fn spawn_test_server(
+        bearer_token: Option<String>,
+    ) -> (String, std::thread::JoinHandle<()>, Arc<std::sync::atomic::AtomicBool>) {
+        let (addr, handle, flag, _hub) = spawn_test_server_with_hub(bearer_token);
+        (addr, handle, flag)
     }
 
     fn http_request(addr: &str, req: &str) -> (u16, String, String) {
@@ -1912,5 +1909,98 @@ mod tests {
         let (status, _h, body) = http_request(&addr, &req);
         assert_eq!(status, 200);
         assert!(body.contains("\"status\":\"ok\""));
+    }
+
+    fn read_until_contains(
+        stream: &mut std::net::TcpStream,
+        needle: &[u8],
+        timeout: Duration,
+    ) -> Vec<u8> {
+        use std::io::Read as _;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(needle.len()).any(|w| w == needle) {
+                        break;
+                    }
+                }
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+        buf
+    }
+
+    fn connect_raw(addr: &str, request: &str) -> std::net::TcpStream {
+        use std::io::Write as _;
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        stream
+    }
+
+    #[test]
+    fn sse_stream_headers_flush_promptly_and_events_reach_two_clients() {
+        let (addr, _handle, _flag, hub) = spawn_test_server_with_hub(None);
+        let req = format!(
+            "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
+        );
+        let mut c1 = connect_raw(&addr, &req);
+        let mut c2 = connect_raw(&addr, &req);
+
+        let h1 = read_until_contains(&mut c1, b"\r\n\r\n", Duration::from_secs(2));
+        let h2 = read_until_contains(&mut c2, b"\r\n\r\n", Duration::from_secs(2));
+        let hs1 = String::from_utf8_lossy(&h1).to_string();
+        let hs2 = String::from_utf8_lossy(&h2).to_string();
+        assert!(hs1.starts_with("HTTP/1.1 200"), "c1 headers: {hs1}");
+        assert!(hs2.starts_with("HTTP/1.1 200"), "c2 headers: {hs2}");
+        assert!(hs1.to_lowercase().contains("content-type: text/event-stream"), "c1: {hs1}");
+        assert!(hs2.to_lowercase().contains("content-type: text/event-stream"), "c2: {hs2}");
+
+        // Push after headers were received (proves headers flushed without event) then deliver to both.
+        hub.push_event(HarnessEvent::TurnStarted { turn_id: 42 });
+
+        let b1 = read_until_contains(&mut c1, b"turn_started", Duration::from_secs(2));
+        let b2 = read_until_contains(&mut c2, b"turn_started", Duration::from_secs(2));
+        let s1 = String::from_utf8_lossy(&b1).to_string();
+        let s2 = String::from_utf8_lossy(&b2).to_string();
+        assert!(s1.contains("data:"), "c1 missing data: {s1}");
+        assert!(s1.contains("turn_started"), "c1 missing event: {s1}");
+        assert!(s2.contains("data:"), "c2 missing data: {s2}");
+        assert!(s2.contains("turn_started"), "c2 missing event: {s2}");
+    }
+
+    #[test]
+    fn audio_stream_headers_flush_promptly_and_pcm_bytes_arrive() {
+        let (addr, _handle, _flag, hub) = spawn_test_server_with_hub(None);
+        let req = "GET /api/audio/stream HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        let mut c1 = connect_raw(&addr, req);
+        let headers = read_until_contains(&mut c1, b"\r\n\r\n", Duration::from_secs(2));
+        let hs = String::from_utf8_lossy(&headers).to_string();
+        assert!(hs.starts_with("HTTP/1.1 200"), "headers: {hs}");
+        assert!(hs.to_lowercase().contains("content-type: audio/l16"), "headers: {hs}");
+
+        hub.push_event(HarnessEvent::AudioChunk {
+            seq: 1,
+            sample_rate: 24_000,
+            pcm_i16: vec![100, -100, 200],
+        });
+
+        // The raw PCM bytes (little-endian i16) will appear in the chunked body.
+        // 100i16 LE = [100, 0], -100i16 LE = [156, 255], 200i16 LE = [200, 0]
+        let needle = [100u8, 0u8, 156u8, 255u8, 200u8, 0u8];
+        let body = read_until_contains(&mut c1, &needle, Duration::from_secs(2));
+        assert!(body.windows(needle.len()).any(|w| w == needle), "pcm bytes not found in stream output (len={})", body.len());
     }
 }
