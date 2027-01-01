@@ -9,6 +9,8 @@ use provider::{ChatMessage, ChatRequest, LlmProvider, ProviderEvent, build_provi
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
+#[cfg(feature = "mcp")]
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use subagents::SubagentManager;
 use synthcode_channels::{HarnessEvent, TurnStats};
@@ -52,7 +54,7 @@ pub struct Harness {
     turn_counter: u64,
     depth: usize,
     #[cfg(feature = "mcp")]
-    mcp_clients: Vec<(String, synthcode_mcp::McpClient)>,
+    mcp_clients: Arc<Mutex<Vec<(String, synthcode_mcp::McpClient)>>>,
     #[cfg(feature = "mcp")]
     mcp_tools: Vec<(String, String, ToolSchema)>,
 }
@@ -206,6 +208,27 @@ impl Harness {
         provider_override: Option<&str>,
         model_override: Option<&str>,
     ) -> Result<Self, synthcode_config::ConfigError> {
+        #[cfg(feature = "mcp")]
+        {
+            Self::new_inner(config, workspace_root, provider_override, model_override, None)
+        }
+        #[cfg(not(feature = "mcp"))]
+        {
+            Self::new_inner(config, workspace_root, provider_override, model_override)
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    fn new_inner(
+        config: Config,
+        workspace_root: PathBuf,
+        provider_override: Option<&str>,
+        model_override: Option<&str>,
+        inherited_mcp: Option<(
+            Arc<Mutex<Vec<(String, synthcode_mcp::McpClient)>>>,
+            Vec<(String, String, ToolSchema)>,
+        )>,
+    ) -> Result<Self, synthcode_config::ConfigError> {
         let resolved = config.resolve_provider(provider_override, model_override)?;
         let provider = build_provider(&resolved);
         let mode = config.permission_mode;
@@ -214,8 +237,10 @@ impl Harness {
         tool_ctx.max_command_bytes = config.safety.max_command_output_bytes;
         tool_ctx.command_timeout_secs = config.safety.command_timeout_secs;
 
-        #[cfg(feature = "mcp")]
-        let (mcp_clients, mcp_tools) = Self::init_mcp_servers(&config);
+        let (mcp_clients, mcp_tools) = match inherited_mcp {
+            Some((clients, tools)) => (clients, tools),
+            None => Self::init_mcp_servers(&config),
+        };
 
         Ok(Self {
             subagents: SubagentManager::new(config.subagents.clone()),
@@ -228,10 +253,37 @@ impl Harness {
             provider,
             turn_counter: 0,
             depth: 0,
-            #[cfg(feature = "mcp")]
             mcp_clients,
-            #[cfg(feature = "mcp")]
             mcp_tools,
+        })
+    }
+
+    #[cfg(not(feature = "mcp"))]
+    fn new_inner(
+        config: Config,
+        workspace_root: PathBuf,
+        provider_override: Option<&str>,
+        model_override: Option<&str>,
+    ) -> Result<Self, synthcode_config::ConfigError> {
+        let resolved = config.resolve_provider(provider_override, model_override)?;
+        let provider = build_provider(&resolved);
+        let mode = config.permission_mode;
+        let mut tool_ctx = ToolContext::new(workspace_root.clone(), "main");
+        tool_ctx.max_read_bytes = config.safety.max_file_read_bytes;
+        tool_ctx.max_command_bytes = config.safety.max_command_output_bytes;
+        tool_ctx.command_timeout_secs = config.safety.command_timeout_secs;
+
+        Ok(Self {
+            subagents: SubagentManager::new(config.subagents.clone()),
+            config,
+            workspace_root,
+            session_id: session::new_session_id(),
+            mode,
+            tool_ctx,
+            messages: vec![ChatMessage::system(DEFAULT_SYSTEM_PROMPT)],
+            provider,
+            turn_counter: 0,
+            depth: 0,
         })
     }
 
@@ -239,34 +291,80 @@ impl Harness {
     fn init_mcp_servers(
         config: &Config,
     ) -> (
-        Vec<(String, synthcode_mcp::McpClient)>,
+        Arc<Mutex<Vec<(String, synthcode_mcp::McpClient)>>>,
         Vec<(String, String, ToolSchema)>,
     ) {
         let mut clients = Vec::new();
         let mut tools = Vec::new();
         for (server_name, srv) in &config.mcp_servers {
             let args: Vec<&str> = srv.args.iter().map(String::as_str).collect();
-            let Ok(mut client) = synthcode_mcp::McpClient::spawn(&srv.command, &args) else {
-                continue;
+            let mut client = match synthcode_mcp::McpClient::spawn(&srv.command, &args) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("synthcode: warning: failed to spawn MCP server '{server_name}': {e}");
+                    continue;
+                }
             };
-            let _ = client.initialize();
-            if let Ok(list) = client.list_tools() {
-                for t in list {
-                    let namespaced = format!("mcp__{server_name}__{}", t.name);
-                    tools.push((
-                        server_name.clone(),
-                        t.name,
-                        ToolSchema {
-                            name: namespaced,
-                            description: t.description,
-                            parameters: t.input_schema,
-                        },
-                    ));
+            if let Err(e) = client.initialize() {
+                eprintln!("synthcode: warning: failed to initialize MCP server '{server_name}': {e}");
+                continue;
+            }
+            match client.list_tools() {
+                Ok(list) => {
+                    for t in list {
+                        let namespaced = format!("mcp__{server_name}__{}", t.name);
+                        tools.push((
+                            server_name.clone(),
+                            t.name,
+                            ToolSchema {
+                                name: namespaced,
+                                description: t.description,
+                                parameters: t.input_schema,
+                            },
+                        ));
+                    }
+                    clients.push((server_name.clone(), client));
+                }
+                Err(e) => {
+                    eprintln!("synthcode: warning: failed to list tools for MCP server '{server_name}': {e}");
                 }
             }
-            clients.push((server_name.clone(), client));
         }
-        (clients, tools)
+        (Arc::new(Mutex::new(clients)), tools)
+    }
+
+    #[cfg(feature = "mcp")]
+    fn spawn_mcp_client_for(
+        &self,
+        server_name: &str,
+    ) -> Result<synthcode_mcp::McpClient, String> {
+        let srv = self
+            .config
+            .mcp_servers
+            .get(server_name)
+            .ok_or_else(|| format!("MCP server '{server_name}' not configured"))?;
+        let args: Vec<&str> = srv.args.iter().map(String::as_str).collect();
+        let mut client = synthcode_mcp::McpClient::spawn(&srv.command, &args)
+            .map_err(|e| format!("failed to spawn MCP server '{server_name}': {e}"))?;
+        client
+            .initialize()
+            .map_err(|e| format!("failed to initialize MCP server '{server_name}': {e}"))?;
+        Ok(client)
+    }
+
+    #[cfg(feature = "mcp")]
+    fn reconnect_mcp_server(&self, server_name: &str) -> Result<(), String> {
+        let client = self.spawn_mcp_client_for(server_name)?;
+        let mut guard = self
+            .mcp_clients
+            .lock()
+            .map_err(|_| "MCP client mutex poisoned".to_string())?;
+        if let Some(entry) = guard.iter_mut().find(|(n, _)| n == server_name) {
+            entry.1 = client;
+        } else {
+            guard.push((server_name.to_string(), client));
+        }
+        Ok(())
     }
 
     /// Uses the configured `context_window` (default 32k tokens ≈ 96k chars, leaving headroom)
@@ -416,7 +514,7 @@ impl Harness {
             while let Some(tc) = tool_iter.next() {
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     let cancelled_text = "error: cancelled by user".to_string();
-                    journal_entry(&self.session_id, "tool_call", &format!("{}({})", tc.name, tc.arguments));
+                    journal_entry(&self.session_id, "tool_call", &bounded_journal_text(&format!("{}({})", tc.name, tc.arguments), 2000));
                     journal_entry(
                         &self.session_id,
                         "tool_result",
@@ -427,7 +525,7 @@ impl Harness {
                         cancelled_text.clone(),
                     ));
                     for remaining in tool_iter {
-                        journal_entry(&self.session_id, "tool_call", &format!("{}({})", remaining.name, remaining.arguments));
+                        journal_entry(&self.session_id, "tool_call", &bounded_journal_text(&format!("{}({})", remaining.name, remaining.arguments), 2000));
                         journal_entry(
                             &self.session_id,
                             "tool_result",
@@ -443,7 +541,7 @@ impl Harness {
                 }
                 stats.tool_calls += 1;
                 let summary = redact_secrets(&format!("{}({})", tc.name, tc.arguments));
-                journal_entry(&self.session_id, "tool_call", &format!("{}({})", tc.name, tc.arguments));
+                journal_entry(&self.session_id, "tool_call", &bounded_journal_text(&format!("{}({})", tc.name, tc.arguments), 2000));
                 on_event(HarnessEvent::ToolRequested {
                     call_id: tc.id.clone(),
                     tool: tc.name.clone(),
@@ -705,51 +803,109 @@ impl Harness {
             .find(|(_, _, s)| s.name == name)
             .cloned()
         {
-            if let Some((_, client)) = self.mcp_clients.iter_mut().find(|(n, _)| *n == srv_name) {
-                return match client.call_tool(&orig_name, args.clone()) {
-                    Ok(val) => {
-                        let is_err = val.get("isError").and_then(Value::as_bool).unwrap_or(false);
-                        let extracted = val
-                            .get("content")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|c| c.get("text").and_then(Value::as_str))
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            })
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| val.to_string());
-                        let mut text = redact_secrets(&extracted);
-                        let cap = self.config.safety.max_command_output_bytes;
-                        if text.len() > cap {
-                            let mut end = cap;
-                            while end > 0 && !text.is_char_boundary(end) {
-                                end -= 1;
-                            }
-                            text.truncate(end);
-                            text.push_str("\n... [truncated]");
-                        }
-                        on_event(HarnessEvent::ToolCompleted {
-                            call_id: call_id.to_string(),
-                            ok: !is_err,
-                            output_summary: text.chars().take(200).collect(),
-                            changed_files: Vec::new(),
-                        });
-                        text
-                    }
-                    Err(e) => {
-                        let msg = redact_secrets(&format!("error: {e}"));
+            let cap = self.config.safety.max_command_output_bytes;
+            let call_once =
+                |this: &Self, srv_name: &str, orig_name: &str, args: &Value| -> Result<Value, synthcode_mcp::McpError> {
+                    let mut guard = this.mcp_clients.lock().map_err(|_| {
+                        synthcode_mcp::McpError::Rpc("MCP client mutex poisoned".to_string())
+                    })?;
+                    let (_, client) = guard
+                        .iter_mut()
+                        .find(|(n, _)| n == srv_name)
+                        .ok_or_else(|| {
+                            synthcode_mcp::McpError::Rpc(format!("MCP server '{srv_name}' not found"))
+                        })?;
+                    client.call_tool(orig_name, args.clone())
+                };
+
+            // Ensure liveness before first attempt.
+            let needs_reconnect = {
+                let mut guard = match self.mcp_clients.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        let msg = redact_secrets("error: MCP client mutex poisoned");
                         on_event(HarnessEvent::ToolCompleted {
                             call_id: call_id.to_string(),
                             ok: false,
                             output_summary: msg.clone(),
                             changed_files: Vec::new(),
                         });
-                        msg
+                        return msg;
                     }
                 };
+                match guard.iter_mut().find(|(n, _)| n == &srv_name) {
+                    Some((_, client)) => !client.is_alive(),
+                    None => true,
+                }
+            };
+            if needs_reconnect {
+                if let Err(e) = self.reconnect_mcp_server(&srv_name) {
+                    let msg = redact_secrets(&format!("error: {e}"));
+                    on_event(HarnessEvent::ToolCompleted {
+                        call_id: call_id.to_string(),
+                        ok: false,
+                        output_summary: msg.clone(),
+                        changed_files: Vec::new(),
+                    });
+                    return msg;
+                }
             }
+
+            let result = match call_once(self, &srv_name, &orig_name, args) {
+                Ok(val) => Ok(val),
+                Err(e) if e.is_transport() => {
+                    match self.reconnect_mcp_server(&srv_name) {
+                        Ok(()) => call_once(self, &srv_name, &orig_name, args),
+                        Err(re) => Err(synthcode_mcp::McpError::Rpc(format!(
+                            "{e}; reconnect failed: {re}"
+                        ))),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+
+            return match result {
+                Ok(val) => {
+                    let is_err = val.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                    let extracted = val
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|c| c.get("text").and_then(Value::as_str))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| val.to_string());
+                    let mut text = redact_secrets(&extracted);
+                    if text.len() > cap {
+                        let mut end = cap;
+                        while end > 0 && !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        text.truncate(end);
+                        text.push_str("\n... [truncated]");
+                    }
+                    on_event(HarnessEvent::ToolCompleted {
+                        call_id: call_id.to_string(),
+                        ok: !is_err,
+                        output_summary: text.chars().take(200).collect(),
+                        changed_files: Vec::new(),
+                    });
+                    text
+                }
+                Err(e) => {
+                    let msg = redact_secrets(&format!("error: {e}"));
+                    on_event(HarnessEvent::ToolCompleted {
+                        call_id: call_id.to_string(),
+                        ok: false,
+                        output_summary: msg.clone(),
+                        changed_files: Vec::new(),
+                    });
+                    msg
+                }
+            };
         }
 
         let tool_result = if name == "run_command" {
@@ -853,6 +1009,8 @@ impl Harness {
                 let child_role = rec.role.clone();
                 let shared_locks = self.tool_ctx.locks.clone();
                 let done_tx = self.subagents.completion_sender();
+                #[cfg(feature = "mcp")]
+                let inherited_mcp = Some((Arc::clone(&self.mcp_clients), self.mcp_tools.clone()));
 
                 let spawn_res = std::thread::Builder::new()
                     .name(format!("synthcode-{child_id}"))
@@ -862,12 +1020,22 @@ impl Harness {
                         let mut status = subagents::SubagentStatus::Completed;
 
                         let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            match Harness::new(
+                            #[cfg(feature = "mcp")]
+                            let child_harness = Harness::new_inner(
                                 child_cfg,
                                 child_ws,
                                 provider_override.as_deref(),
                                 model_override.as_deref(),
-                            ) {
+                                inherited_mcp,
+                            );
+                            #[cfg(not(feature = "mcp"))]
+                            let child_harness = Harness::new_inner(
+                                child_cfg,
+                                child_ws,
+                                provider_override.as_deref(),
+                                model_override.as_deref(),
+                            );
+                            match child_harness {
                                 Ok(mut child) => {
                                     child.depth = child_depth;
                                     child.tool_ctx.owner_id = child_id.clone();
@@ -1406,5 +1574,12 @@ data: {\"type\":\"message_stop\"}\n";
         assert!(out.starts_with("xxxxxxxxxx"));
         assert!(out.contains("[truncated]"));
         assert!(bounded_journal_text("short", 10) == "short");
+
+        // Tool-call journal entries use the same helper; very long args must be bounded.
+        let long_args = "a".repeat(5000);
+        let tool_call = format!("run_command({{\"cmd\":\"{long_args}\"}})");
+        let bounded = bounded_journal_text(&tool_call, 2000);
+        assert!(bounded.chars().count() <= 2000 + "... [truncated]".chars().count());
+        assert!(bounded.contains("[truncated]"));
     }
 }

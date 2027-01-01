@@ -27,6 +27,24 @@ pub enum McpError {
     Timeout(u64),
 }
 
+impl McpError {
+    /// True when the error indicates the transport/child process is broken and
+    /// the client should be considered dead (eligible for reconnect+retry).
+    pub fn is_transport(&self) -> bool {
+        match self {
+            McpError::Io(_) => true,
+            McpError::Rpc(msg) => {
+                let m = msg.to_lowercase();
+                m.contains("closed stdout")
+                    || m.contains("broken pipe")
+                    || m.contains("pipe")
+                    || m.contains("connection reset")
+            }
+            McpError::Json(_) | McpError::Timeout(_) => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpToolInfo {
     pub name: String,
@@ -137,6 +155,15 @@ impl McpClient {
         String::from_utf8_lossy(buf.make_contiguous()).to_string()
     }
 
+    /// Returns true when the child process is still running.
+    pub fn is_alive(&mut self) -> bool {
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) => false,
+            Err(_) => false,
+        }
+    }
+
     /// Performs the MCP `initialize` + `notifications/initialized` handshake.
     pub fn initialize(&mut self) -> Result<Value, McpError> {
         let res = self.call_raw(
@@ -175,7 +202,8 @@ impl McpClient {
         self.stdin.flush()?;
 
         let started = Instant::now();
-        // Skip notifications / unrelated lines until we see the matching response id.
+        // Read lines until we see the matching response id. Handle server-initiated
+        // requests (method + id) by replying, and ignore server notifications.
         loop {
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
@@ -199,6 +227,21 @@ impl McpClient {
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
+
+            if let Some(method_name) = v.get("method").and_then(Value::as_str) {
+                // Server -> client request (has method and id): reply and continue.
+                if let Some(req_id) = v.get("id") {
+                    if !req_id.is_null() {
+                        let reply = build_server_request_reply(method_name, req_id.clone());
+                        writeln!(self.stdin, "{reply}")?;
+                        self.stdin.flush()?;
+                    }
+                    // id missing/null with method is treated as notification-like; ignore.
+                }
+                // Notification (method, no id) or handled request: keep waiting.
+                continue;
+            }
+
             if v.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }
@@ -285,6 +328,34 @@ pub fn build_jsonrpc_request(id: u64, method: &str, params: Value) -> String {
     .to_string()
 }
 
+/// Builds a JSON-RPC reply for a server-initiated request. Preserves the
+/// request id type (number/string) as received.
+pub fn build_server_request_reply(method: &str, id: Value) -> String {
+    match method {
+        "ping" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        })
+        .to_string(),
+        "roots/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "roots": [] }
+        })
+        .to_string(),
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": "method not supported by synthcode"
+            }
+        })
+        .to_string(),
+    }
+}
+
 pub fn parse_jsonrpc_response(line: &str) -> Result<Value, McpError> {
     let v: Value = serde_json::from_str(line)?;
     if let Some(err) = v.get("error") {
@@ -329,5 +400,86 @@ mod tests {
         assert!(!is_mutating_tool_name_desc("list_tools", "List available tools"));
         // unknown defaults to mutating
         assert!(is_mutating_tool_name_desc("frobnicate", ""));
+    }
+
+    #[test]
+    fn server_request_reply_preserves_id_and_methods() {
+        let ping: Value = serde_json::from_str(&build_server_request_reply("ping", json!(99))).unwrap();
+        assert_eq!(ping["jsonrpc"], "2.0");
+        assert_eq!(ping["id"], 99);
+        assert_eq!(ping["result"], json!({}));
+        assert!(ping.get("error").is_none());
+
+        let roots: Value =
+            serde_json::from_str(&build_server_request_reply("roots/list", json!("s1"))).unwrap();
+        assert_eq!(roots["id"], "s1");
+        assert_eq!(roots["result"], json!({"roots": []}));
+
+        let unknown: Value =
+            serde_json::from_str(&build_server_request_reply("nope/method", json!(7))).unwrap();
+        assert_eq!(unknown["id"], 7);
+        assert_eq!(unknown["error"]["code"], -32601);
+        assert_eq!(unknown["error"]["message"], "method not supported by synthcode");
+    }
+
+    #[test]
+    fn transport_error_detection() {
+        assert!(McpError::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe")).is_transport());
+        assert!(McpError::Rpc("MCP server closed stdout waiting for response id 1".into()).is_transport());
+        assert!(McpError::Rpc("broken pipe".into()).is_transport());
+        assert!(!McpError::Timeout(1).is_transport());
+        assert!(!McpError::Rpc("some other rpc error".into()).is_transport());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handles_server_requests_notifications_and_response() {
+        // Fake MCP server: responds to initialize, then for the next request it emits
+        // a notification, a ping request, a roots/list request (string id), an unknown
+        // request, waits for our replies (echoed to stderr), then returns the real response.
+        let script = r#"
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"fake","version":"1"}}}'
+read line
+read line
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"x":1}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":99,"method":"ping","params":{}}'
+read reply1
+printf 'REPLY1:%s\n' "$reply1" >&2
+printf '%s\n' '{"jsonrpc":"2.0","id":"s1","method":"roots/list","params":{}}'
+read reply2
+printf 'REPLY2:%s\n' "$reply2" >&2
+printf '%s\n' '{"jsonrpc":"2.0","id":100,"method":"something/else"}'
+read reply3
+printf 'REPLY3:%s\n' "$reply3" >&2
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"ok":true}}'
+"#;
+        let mut client = McpClient::spawn("sh", &["-c", script]).expect("spawn fake mcp");
+        let init = client.initialize().expect("init");
+        assert_eq!(init["protocolVersion"], "2024-11-05");
+        let res = client
+            .call_raw_with_timeout("tools/list", json!({}), Duration::from_secs(5))
+            .expect("call should complete despite server requests");
+        assert_eq!(res["ok"], true);
+        // Give stderr drain a moment to capture replies.
+        std::thread::sleep(Duration::from_millis(50));
+        let err = client.stderr_tail();
+        assert!(err.contains("REPLY1:"), "stderr tail: {err}");
+        assert!(err.contains(r#""id":99"#), "stderr tail: {err}");
+        assert!(err.contains(r#""result":{}"#), "stderr tail: {err}");
+        assert!(err.contains("REPLY2:"), "stderr tail: {err}");
+        assert!(err.contains(r#""id":"s1""#), "stderr tail: {err}");
+        assert!(err.contains(r#""roots":[]"#), "stderr tail: {err}");
+        assert!(err.contains("REPLY3:"), "stderr tail: {err}");
+        assert!(err.contains(r#""code":-32601"#), "stderr tail: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_alive_detects_exited_child() {
+        let mut client = McpClient::spawn("sh", &["-c", "exit 0"]).expect("spawn");
+        // wait for exit
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!client.is_alive());
     }
 }
