@@ -129,20 +129,15 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 state.mode = cfg.permission_mode;
                 state.active_voice = cfg.voice.default_voice.clone();
                 let (fe, core) = synthcode_channels::in_proc_channel();
-                spawn_harness_worker(
-                    cfg,
-                    workspace,
-                    provider,
-                    model,
-                    max_steps,
-                    core,
-                )?;
+                spawn_harness_worker(cfg, workspace, provider, model, max_steps, core)?;
                 synthcode_tui::terminal_ui::run_interactive(&mut state, &fe)?;
                 return Ok(0);
             }
             #[cfg(not(feature = "tui"))]
             {
-                eprintln!("tui requires Cargo feature 'tui' (run with: cargo run --features tui -- tui)");
+                eprintln!(
+                    "tui requires Cargo feature 'tui' (run with: cargo run --features tui -- tui)"
+                );
                 return Ok(1);
             }
         }
@@ -159,20 +154,15 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 state.active_voice = cfg.voice.default_voice.clone();
                 state.stt_model = cfg.voice.stt_model.clone();
                 let (fe, core) = synthcode_channels::in_proc_channel();
-                spawn_harness_worker(
-                    cfg,
-                    workspace,
-                    provider,
-                    model,
-                    max_steps,
-                    core,
-                )?;
+                spawn_harness_worker(cfg, workspace, provider, model, max_steps, core)?;
                 synthcode_gui::gpui_app::launch_workbench(state, Some(fe));
                 return Ok(0);
             }
             #[cfg(not(feature = "gui"))]
             {
-                eprintln!("gui requires Cargo feature 'gui' (run with: cargo run --features gui -- gui)");
+                eprintln!(
+                    "gui requires Cargo feature 'gui' (run with: cargo run --features gui -- gui)"
+                );
                 return Ok(1);
             }
         }
@@ -346,7 +336,9 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             #[cfg(not(feature = "webui"))]
             {
                 let _ = (bind_addr, allow_remote);
-                eprintln!("serve requires Cargo feature 'webui' (run with: cargo run --features webui -- serve)");
+                eprintln!(
+                    "serve requires Cargo feature 'webui' (run with: cargo run --features webui -- serve)"
+                );
                 return Ok(1);
             }
         }
@@ -371,13 +363,16 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                             " "
                         };
                         let state = if v.cached { "cached" } else { "remote" };
-                        println!("{mark} {:<28} {:<10} {:<10} {state}", v.id, format!("{:?}", v.group), format!("{:?}", v.gender));
+                        println!(
+                            "{mark} {:<28} {:<10} {:<10} {state}",
+                            v.id,
+                            format!("{:?}", v.group),
+                            format!("{:?}", v.gender)
+                        );
                     }
                 }
                 "download-stt" => {
-                    let preset = model
-                        .as_deref()
-                        .unwrap_or(&cfg.voice.stt_model);
+                    let preset = model.as_deref().unwrap_or(&cfg.voice.stt_model);
                     let files = download::download_moonshine_model(
                         &paths,
                         preset,
@@ -390,19 +385,25 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                             }
                         },
                     )?;
-                    eprintln!("\nDownloaded {} Moonshine file(s) to {}", files.len(), paths.moonshine_preset_dir(preset).display());
+                    eprintln!(
+                        "\nDownloaded {} Moonshine file(s) to {}",
+                        files.len(),
+                        paths.moonshine_preset_dir(preset).display()
+                    );
                 }
                 "download" => {
-                    let target_voice = voice_name
-                        .as_deref()
-                        .unwrap_or(&cfg.voice.default_voice);
-                    download::download_phonon_model(&paths, cfg.voice.offline, &mut |done, total| {
-                        if let Some(t) = total {
-                            eprint!("\r[model] {done}/{t} bytes");
-                        } else {
-                            eprint!("\r[model] {done} bytes");
-                        }
-                    })?;
+                    let target_voice = voice_name.as_deref().unwrap_or(&cfg.voice.default_voice);
+                    download::download_phonon_model(
+                        &paths,
+                        cfg.voice.offline,
+                        &mut |done, total| {
+                            if let Some(t) = total {
+                                eprint!("\r[model] {done}/{t} bytes");
+                            } else {
+                                eprint!("\r[model] {done} bytes");
+                            }
+                        },
+                    )?;
                     let vpath = download::download_phonon_voice(
                         &paths,
                         target_voice,
@@ -418,9 +419,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                     eprintln!("\nDownloaded voice to {}", vpath.display());
                 }
                 "test" => {
-                    let target_voice = voice_name
-                        .as_deref()
-                        .unwrap_or(&cfg.voice.default_voice);
+                    let target_voice = voice_name.as_deref().unwrap_or(&cfg.voice.default_voice);
                     let raw = rest[2..]
                         .iter()
                         .map(|s| s.to_string_lossy())
@@ -433,7 +432,10 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                     };
                     #[cfg(feature = "phonon-native")]
                     {
-                        use synthcode_voice::{TtsEngine, VoiceSpec, audio::write_wav_pcm16, phonon::PhononNativeEngine};
+                        use synthcode_voice::{
+                            TtsEngine, VoiceSpec, audio::write_wav_pcm16,
+                            phonon::PhononNativeEngine,
+                        };
                         let engine = PhononNativeEngine::load(&paths, target_voice)?;
                         let cancel = AtomicBool::new(false);
                         let mut samples = Vec::new();
@@ -451,26 +453,33 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                             },
                         )?;
                         let dest = out_path.unwrap_or_else(|| {
-                            std::env::temp_dir().join(format!(
-                                "synthcode_voice_test_{}.wav",
-                                std::process::id()
-                            ))
+                            std::env::temp_dir()
+                                .join(format!("synthcode_voice_test_{}.wav", std::process::id()))
                         });
                         write_wav_pcm16(&dest, sr, &samples)?;
-                        println!("Wrote {} samples ({sr} Hz) to {}", samples.len(), dest.display());
+                        println!(
+                            "Wrote {} samples ({sr} Hz) to {}",
+                            samples.len(),
+                            dest.display()
+                        );
                     }
                     #[cfg(not(feature = "phonon-native"))]
                     {
                         let _ = (target_voice, text, out_path);
-                        eprintln!("voice test requires feature 'phonon-native' (cargo run -p synthcode-cli --features phonon-native ... or cargo run --features voice -- voice test ...)");
+                        eprintln!(
+                            "voice test requires feature 'phonon-native' (cargo run -p synthcode-cli --features phonon-native ... or cargo run --features voice -- voice test ...)"
+                        );
                         return Ok(1);
                     }
                 }
                 "listen" => {
                     #[cfg(all(feature = "cpal", feature = "moonshine-rs"))]
                     {
-                        use synthcode_voice::{MOONSHINE_SAMPLE_RATE, SttEngine, audio::resample_mono_f32};
-                        let (out_dev, in_dev) = synthcode_voice::audio_io::describe_default_devices()?;
+                        use synthcode_voice::{
+                            MOONSHINE_SAMPLE_RATE, SttEngine, audio::resample_mono_f32,
+                        };
+                        let (out_dev, in_dev) =
+                            synthcode_voice::audio_io::describe_default_devices()?;
                         println!("output_device: {out_dev}");
                         println!("input_device: {}", in_dev.as_deref().unwrap_or("(none)"));
                         let model_dir = paths.moonshine_preset_dir(&cfg.voice.stt_model);
@@ -493,7 +502,8 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                     {
                         #[cfg(feature = "cpal")]
                         {
-                            let (out_dev, in_dev) = synthcode_voice::audio_io::describe_default_devices()?;
+                            let (out_dev, in_dev) =
+                                synthcode_voice::audio_io::describe_default_devices()?;
                             println!("output_device: {out_dev}");
                             println!("input_device: {}", in_dev.as_deref().unwrap_or("(none)"));
                         }
@@ -504,11 +514,17 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                                 &model_dir,
                                 &cfg.voice.stt_model,
                             )?;
-                            println!("Loaded Moonshine ({}) from {}", cfg.voice.stt_model, model_dir.display());
+                            println!(
+                                "Loaded Moonshine ({}) from {}",
+                                cfg.voice.stt_model,
+                                model_dir.display()
+                            );
                         }
                         #[cfg(not(any(feature = "cpal", feature = "moonshine-rs")))]
                         {
-                            eprintln!("voice listen requires features 'voice-stt' and 'audio-io' (Linux needs libasound2-dev for cpal).");
+                            eprintln!(
+                                "voice listen requires features 'voice-stt' and 'audio-io' (Linux needs libasound2-dev for cpal)."
+                            );
                             return Ok(1);
                         }
                     }
@@ -695,17 +711,37 @@ fn spawn_harness_worker(
                     return;
                 }
             };
-            let cancel = AtomicBool::new(false);
+
+            let cancel = std::sync::Arc::new(AtomicBool::new(false));
+            let (q_tx, q_rx) = std::sync::mpsc::channel::<synthcode_channels::HarnessCommand>();
+            let cancel_reader = std::sync::Arc::clone(&cancel);
+            let q_tx_reader = q_tx.clone();
+            std::thread::Builder::new()
+                .name("synthcode-cmd-reader".to_string())
+                .spawn(move || {
+                    while let Ok(cmd) = core.cmd_rx.recv() {
+                        if matches!(cmd, synthcode_channels::HarnessCommand::CancelTurn) {
+                            cancel_reader.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if q_tx_reader.send(cmd).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .ok();
+
             let mut allowed_session_tools: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
-            while let Ok(cmd) = core.cmd_rx.recv() {
+            while let Ok(cmd) = q_rx.recv() {
                 match cmd {
                     synthcode_channels::HarnessCommand::SubmitPrompt { text, .. } => {
                         cancel.store(false, std::sync::atomic::Ordering::Relaxed);
                         let tx = core.event_tx.clone();
+                        let q_rx_ref = &q_rx;
+                        let cancel_ref = std::sync::Arc::clone(&cancel);
                         harness.run_turn(
                             &text,
-                            &cancel,
+                            &cancel_ref,
                             max_steps,
                             &mut |evt| {
                                 let _ = tx.send(evt);
@@ -715,7 +751,7 @@ fn spawn_harness_worker(
                                     return true;
                                 }
                                 // Wait for Allow/Deny response from frontend.
-                                while let Ok(reply) = core.cmd_rx.recv() {
+                                while let Ok(reply) = q_rx_ref.recv() {
                                     match reply {
                                         synthcode_channels::HarnessCommand::ApproveToolCall {
                                             call_id: cid,
@@ -731,8 +767,11 @@ fn spawn_harness_worker(
                                             };
                                         }
                                         synthcode_channels::HarnessCommand::CancelTurn => {
-                                            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            cancel_ref.store(true, std::sync::atomic::Ordering::Relaxed);
                                             return false;
+                                        }
+                                        synthcode_channels::HarnessCommand::StopSubagent { subagent_id } => {
+                                            let _ = harness.subagents.stop(&harness.workspace_root, &subagent_id);
                                         }
                                         _ => {}
                                     }
@@ -788,6 +827,9 @@ fn spawn_harness_worker(
                                 touched_files: rec.touched_files,
                             });
                         }
+                    }
+                    synthcode_channels::HarnessCommand::NewSession => {
+                        harness.session_id = session::new_session_id();
                     }
                     synthcode_channels::HarnessCommand::SelectVoice { voice_id } => {
                         let _ = core.event_tx.send(HarnessEvent::VoiceState {

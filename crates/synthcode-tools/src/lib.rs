@@ -59,11 +59,7 @@ impl ToolOutput {
         }
     }
 
-    pub fn with_edit(
-        text: impl Into<String>,
-        diff: String,
-        changed_file: String,
-    ) -> Self {
+    pub fn with_edit(text: impl Into<String>, diff: String, changed_file: String) -> Self {
         Self {
             ok: true,
             text: text.into(),
@@ -358,41 +354,52 @@ fn edit_file(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, ToolErro
             pairs.push((t, r));
         }
         if pairs.is_empty() {
-            return Err(ToolError::InvalidArgs("'edits' array must not be empty".into()));
+            return Err(ToolError::InvalidArgs(
+                "'edits' array must not be empty".into(),
+            ));
         }
     } else {
         pairs.push((req_str(args, "target")?, req_str(args, "replacement")?));
     }
 
     ctx.locks.acquire(&ctx.owner_id, &path)?;
-    let old = fs::read_to_string(&path)?;
+    let res = (|| -> Result<ToolOutput, ToolError> {
+        let old = fs::read_to_string(&path)?;
 
-    let mut new = old.clone();
-    for (target, replacement) in &pairs {
-        let count = new.matches(target).count();
-        if count == 0 {
-            return Err(ToolError::TargetNotFound(raw_path.to_string()));
+        let mut new = old.clone();
+        for (target, replacement) in &pairs {
+            let count = new.matches(target).count();
+            if count == 0 {
+                return Err(ToolError::TargetNotFound(raw_path.to_string()));
+            }
+            if count > 1 {
+                return Err(ToolError::AmbiguousTarget {
+                    path: raw_path.to_string(),
+                    count,
+                });
+            }
+            new = new.replacen(target, replacement, 1);
         }
-        if count > 1 {
-            return Err(ToolError::AmbiguousTarget {
-                path: raw_path.to_string(),
-                count,
-            });
+
+        if old == new {
+            let rel = display_rel(&ctx.workspace_root, &path);
+            return Ok(ToolOutput::ok(format!("No changes to {rel}")));
         }
-        new = new.replacen(target, replacement, 1);
-    }
 
-    ctx.snapshots.record(ctx.turn_id, &path)?;
-    let _ = ctx.snapshots.persist_last();
-    atomic_write(&path, new.as_bytes())?;
+        ctx.snapshots.record(ctx.turn_id, &path)?;
+        let _ = ctx.snapshots.persist_last();
+        atomic_write(&path, new.as_bytes())?;
 
-    let rel = display_rel(&ctx.workspace_root, &path);
-    let diff = unified_diff(&rel, &old, &new);
-    Ok(ToolOutput::with_edit(
-        format!("Updated {rel} ({} edit(s))\n{diff}", pairs.len()),
-        diff,
-        rel,
-    ))
+        let rel = display_rel(&ctx.workspace_root, &path);
+        let diff = unified_diff(&rel, &old, &new);
+        Ok(ToolOutput::with_edit(
+            format!("Updated {rel} ({} edit(s))\n{diff}", pairs.len()),
+            diff,
+            rel,
+        ))
+    })();
+    ctx.locks.release_owner(&ctx.owner_id);
+    res
 }
 
 fn apply_patch_tool(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
@@ -405,8 +412,8 @@ fn apply_patch_tool(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, T
     for fp in file_patches {
         let path = resolve_confined(&ctx.workspace_root, &fp.path)?;
         let old = fs::read_to_string(&path)?;
-        let new =
-            patch::apply_hunks(&old, &fp.hunks).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
+        let new = patch::apply_hunks(&old, &fp.hunks)
+            .map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
         let rel = display_rel(&ctx.workspace_root, &path);
         staged.push((path, rel, old, new));
     }
@@ -447,7 +454,11 @@ fn apply_patch_tool(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, T
 
     Ok(ToolOutput {
         ok: true,
-        text: format!("Patched {} file(s): {}", changed_files.len(), changed_files.join(", ")),
+        text: format!(
+            "Patched {} file(s): {}",
+            changed_files.len(),
+            changed_files.join(", ")
+        ),
         diff: Some(combined_diff),
         changed_files,
     })
@@ -628,14 +639,8 @@ pub fn run_command_with_cancel(
         })
     };
 
-    let out_handle = child
-        .stdout
-        .take()
-        .map(|s| spawn_reader(Box::new(s)));
-    let err_handle = child
-        .stderr
-        .take()
-        .map(|s| spawn_reader(Box::new(s)));
+    let out_handle = child.stdout.take().map(|s| spawn_reader(Box::new(s)));
+    let err_handle = child.stderr.take().map(|s| spawn_reader(Box::new(s)));
 
     let timeout = Duration::from_secs(ctx.command_timeout_secs.max(1));
     let started = Instant::now();
@@ -655,23 +660,25 @@ pub fn run_command_with_cancel(
             let _ = child.wait();
             return Ok(ToolOutput {
                 ok: false,
-                text: format!("[timeout] command exceeded {}s and was killed", timeout.as_secs()),
+                text: format!(
+                    "[timeout] command exceeded {}s and was killed",
+                    timeout.as_secs()
+                ),
                 diff: None,
                 changed_files: Vec::new(),
             });
         }
-        match child.try_wait().map_err(|e| ToolError::Command(e.to_string()))? {
+        match child
+            .try_wait()
+            .map_err(|e| ToolError::Command(e.to_string()))?
+        {
             Some(st) => break st,
             None => std::thread::sleep(Duration::from_millis(20)),
         }
     };
 
-    let stdout_bytes = out_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr_bytes = err_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let stdout_bytes = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr_bytes = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
 
     let mut combined = String::from_utf8_lossy(&stdout_bytes).to_string();
     let err_str = String::from_utf8_lossy(&stderr_bytes);
@@ -821,14 +828,18 @@ mod tests {
         )
         .unwrap();
         assert!(edit.diff.unwrap().contains("-fn main()"));
-        assert!(fs::read_to_string(dir.join("src/hello.rs"))
-            .unwrap()
-            .contains("hello"));
+        assert!(
+            fs::read_to_string(dir.join("src/hello.rs"))
+                .unwrap()
+                .contains("hello")
+        );
 
         execute_tool(&mut ctx, "undo_edit", &json!({"scope": "last_edit"})).unwrap();
-        assert!(fs::read_to_string(dir.join("src/hello.rs"))
-            .unwrap()
-            .contains("hi"));
+        assert!(
+            fs::read_to_string(dir.join("src/hello.rs"))
+                .unwrap()
+                .contains("hi")
+        );
 
         // Undo file creation removes the untracked file completely.
         execute_tool(&mut ctx, "undo_edit", &json!({"scope": "last_edit"})).unwrap();
@@ -856,7 +867,10 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, ToolError::AmbiguousTarget { count: 2, .. }));
         // Original file remains untouched.
-        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "foo bar foo\n");
+        assert_eq!(
+            fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "foo bar foo\n"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -874,10 +888,18 @@ mod tests {
         let diff = "--- a/lib.rs\n+++ b/lib.rs\n@@ -1,3 +1,3 @@\n fn a() {}\n-fn b() {}\n+fn b_new() {}\n fn c() {}\n";
         let out = execute_tool(&mut ctx, "apply_patch", &json!({"patch": diff})).unwrap();
         assert_eq!(out.changed_files, vec!["lib.rs"]);
-        assert!(fs::read_to_string(dir.join("lib.rs")).unwrap().contains("fn b_new()"));
+        assert!(
+            fs::read_to_string(dir.join("lib.rs"))
+                .unwrap()
+                .contains("fn b_new()")
+        );
 
         execute_tool(&mut ctx, "undo_edit", &json!({"scope": "last_edit"})).unwrap();
-        assert!(fs::read_to_string(dir.join("lib.rs")).unwrap().contains("fn b()"));
+        assert!(
+            fs::read_to_string(dir.join("lib.rs"))
+                .unwrap()
+                .contains("fn b()")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -959,12 +981,18 @@ mod tests {
 --- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n\
 --- a/b.txt\n+++ b/b.txt\n@@ -1,2 +1,2 @@\n alpha\n-MISSING\n+BETA\n";
         assert!(execute_tool(&mut ctx, "apply_patch", &json!({"patch": bad_patch})).is_err());
-        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "one\r\ntwo\r\nthree");
+        assert_eq!(
+            fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "one\r\ntwo\r\nthree"
+        );
 
         // Good patch preserves CRLF and lack of trailing newline
         let ok_patch = "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n";
         execute_tool(&mut ctx, "apply_patch", &json!({"patch": ok_patch})).unwrap();
-        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "one\r\nTWO\r\nthree");
+        assert_eq!(
+            fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "one\r\nTWO\r\nthree"
+        );
 
         // Check `apply_patch` handles YAML `---` removed line inside a hunk.
         execute_tool(
@@ -978,7 +1006,12 @@ mod tests {
 
         // UTF-8 truncation does not panic on multi-byte output
         ctx.max_command_bytes = 5;
-        let out = execute_tool(&mut ctx, "run_command", &json!({"command": "printf 'éééééé'"})).unwrap();
+        let out = execute_tool(
+            &mut ctx,
+            "run_command",
+            &json!({"command": "printf 'éééééé'"}),
+        )
+        .unwrap();
         assert!(out.text.contains("[truncated]"));
 
         let _ = fs::remove_dir_all(&dir);

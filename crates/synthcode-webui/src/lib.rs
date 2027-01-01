@@ -355,11 +355,18 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
   </div>
   <script type="module">
     const TOKEN = "__SYNTHCODE_TOKEN__";
+    const BEARER = "__SYNTHCODE_BEARER__";
+    const authHeaders = () => {
+      const h = { 'Content-Type': 'application/json', 'X-Synthcode-Token': TOKEN };
+      if (BEARER) h['Authorization'] = `Bearer ${BEARER}`;
+      return h;
+    };
+    const withToken = (url) => BEARER ? `${url}${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(BEARER)}` : url;
     const $ = (id) => document.getElementById(id);
     const sendCmd = async (payload) => {
-      const response = await fetch('/api/command', {
+      const response = await fetch(withToken('/api/command'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Synthcode-Token': TOKEN },
+        headers: authHeaders(),
         body: JSON.stringify(payload)
       });
       if (!response.ok) throw new Error(`Command failed (${response.status}): ${await response.text()}`);
@@ -446,7 +453,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         top.append(role, status); row.append(top, detail); holder.append(row);
       }
     };
-    const health = await fetch('/api/health').then(r => { if (!r.ok) throw new Error('Unable to connect to the local harness'); return r.json(); });
+    const health = await fetch(withToken('/api/health')).then(r => { if (!r.ok) throw new Error('Unable to connect to the local harness'); return r.json(); });
     $('provider').value = health.provider;
     $('session-sub').textContent = `${health.provider} · ${health.model}`;
     $('model-pill').textContent = health.model || 'MODEL READY';
@@ -462,7 +469,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     $('undo-btn').onclick = () => sendCmd({ type: 'undo', scope: 'last-edit' }).catch(showError);
     $('stop-btn').onclick = () => Promise.all([sendCmd({ type: 'cancel_turn' }), sendCmd({ type: 'stop_speech' })]).catch(showError);
     const showError = (error) => addMessage('error', error.message || String(error), 'Connection');
-    const files = await fetch('/api/files').then(r => r.json());
+    const files = await fetch(withToken('/api/files')).then(r => r.json());
     $('metric-files').textContent = files.length > 999 ? '999+' : String(files.length);
     $('project-path').textContent = `LOCAL · ${files.length} FILES`;
     const renderFiles = (query = '') => {
@@ -475,7 +482,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     };
     renderFiles();
     $('file-search').oninput = (e) => renderFiles(e.target.value);
-    const voices = await fetch('/api/voices').then(r => r.json());
+    const voices = await fetch(withToken('/api/voices')).then(r => r.json());
     $('metric-voices').textContent = voices.length > 99 ? '99+' : String(voices.length);
     for (const voice of voices) {
       const li = document.createElement('li'); li.textContent = `${voice.id} · ${voice.group}`;
@@ -491,7 +498,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     $('approve-once').onclick = () => decide({ kind: 'allow_once' });
     $('approve-session').onclick = () => decide({ kind: 'allow_session' });
     $('approve-deny').onclick = () => decide({ kind: 'deny', reason: 'Denied in WebUI' });
-    const es = new EventSource('/api/events');
+    const es = new EventSource(withToken('/api/events'));
     const connectionDots = document.querySelectorAll('.dot');
     const setConnection = (state, label) => {
       $('connection').textContent = label;
@@ -557,7 +564,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         $('audio-btn').textContent = 'Audio enabled';
         if (audioPolling) return; audioPolling = true;
         while (audioPolling) {
-          const buf = await fetch('/api/audio/stream').then(r => r.arrayBuffer());
+          const buf = await fetch(withToken('/api/audio/stream')).then(r => r.arrayBuffer());
           if (buf.byteLength >= 2 && !muted) {
             const pcm = new Int16Array(buf); const audio = audioCtx.createBuffer(1, pcm.length, 24000);
             const samples = audio.getChannelData(0);
@@ -833,7 +840,10 @@ pub fn serve_blocking(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let server = tiny_http::Server::http(bind_addr).map_err(|e| e.to_string())?;
     let token = generate_session_token();
-    let html_with_token = INDEX_HTML.replace("__SYNTHCODE_TOKEN__", &token);
+    let bearer_for_html = bearer_token.clone().unwrap_or_default();
+    let html_with_token = INDEX_HTML
+        .replace("__SYNTHCODE_TOKEN__", &token)
+        .replace("__SYNTHCODE_BEARER__", &bearer_for_html);
     let health_json = serde_json::to_string(&health_payload(&cfg))?;
     let voices_dir = synthcode_voice::cache::VoicePaths::default_locations().voices_dir;
     let voices_json = serde_json::to_string(&catalog::list_catalog(&voices_dir))?;
@@ -842,9 +852,9 @@ pub fn serve_blocking(
         let raw_url = req.url().to_string();
         let (url, query) = raw_url.split_once('?').unwrap_or((raw_url.as_str(), ""));
 
-        // Enforce bearer token on all API routes when remote auth is enabled.
+        // Enforce bearer token on all API routes and the index when remote auth is enabled.
         if let Some(expected) = &bearer_token
-            && url.starts_with("/api/")
+            && (url.starts_with("/api/") || url == "/" || url == "/index.html")
         {
             let header_ok = req
                 .headers()
@@ -1065,7 +1075,7 @@ mod tests {
         assert_eq!(h.default_voice, "Zoey");
         assert_eq!(h.stt_model, "moonshine-base");
         assert!(h.voice_count >= 30);
-        assert!(INDEX_HTML.contains("EventSource('/api/events')"));
+        assert!(INDEX_HTML.contains("EventSource(withToken('/api/events'))"));
         assert!(INDEX_HTML.contains("X-Synthcode-Token"));
 
         let hub = EventHub::new();
