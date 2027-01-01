@@ -8,8 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use snapshot::{FileLockTable, SnapshotError, SnapshotStore};
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use walkdir::WalkDir;
 use workspace::{WorkspaceError, atomic_write, display_rel, resolve_confined, unified_diff};
@@ -324,11 +326,72 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
         .ok_or_else(|| ToolError::InvalidArgs(format!("missing string field '{key}'")))
 }
 
+fn read_next_line_lossy<R: BufRead>(
+    reader: &mut R,
+    max_line_bytes: usize,
+    store: bool,
+) -> std::io::Result<Option<(String, bool)>> {
+    let mut stored: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut saw_any = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if !saw_any {
+                return Ok(None);
+            }
+            break; // EOF after partial line without trailing newline
+        }
+        saw_any = true;
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if store && !truncated {
+                let room = max_line_bytes.saturating_sub(stored.len());
+                if pos <= room {
+                    stored.extend_from_slice(&available[..pos]);
+                } else {
+                    stored.extend_from_slice(&available[..room]);
+                    truncated = true;
+                }
+            } else if store && truncated {
+                // already truncated, just consume
+            }
+            // when not storing, we just consume
+            reader.consume(pos + 1);
+            break;
+        } else {
+            let len = available.len();
+            if store && !truncated {
+                let room = max_line_bytes.saturating_sub(stored.len());
+                if len <= room {
+                    stored.extend_from_slice(&available[..len]);
+                } else {
+                    stored.extend_from_slice(&available[..room]);
+                    truncated = true;
+                }
+            }
+            // when not storing or already truncated, just consume without storing
+            reader.consume(len);
+        }
+    }
+
+    if !store {
+        return Ok(Some((String::new(), false)));
+    }
+    if stored.last() == Some(&b'\r') {
+        stored.pop();
+    }
+    let mut s = String::from_utf8_lossy(&stored).into_owned();
+    if truncated {
+        s.push_str(" ... [line truncated]");
+    }
+    Ok(Some((s, truncated)))
+}
+
 fn read_file(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
     let raw_path = req_str(args, "path")?;
     let path = resolve_confined(&ctx.workspace_root, raw_path)?;
-    let content = fs::read_to_string(&path)?;
-    let lines: Vec<&str> = content.lines().collect();
+    let file = fs::File::open(&path)?;
+    let mut reader = BufReader::new(file);
 
     let start = args
         .get("start_line")
@@ -339,20 +402,25 @@ fn read_file(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
         .get("end_line")
         .and_then(Value::as_u64)
         .map(|n| n as usize)
-        .unwrap_or(lines.len())
-        .min(lines.len());
+        .unwrap_or(usize::MAX);
 
     let mut out = String::new();
-    for idx in start..=end {
-        if idx == 0 || idx > lines.len() {
+    let mut line_no: usize = 0;
+    while let Some((line, _truncated)) = read_next_line_lossy(&mut reader, MAX_LINE_BYTES, line_no + 1 >= start && line_no + 1 <= end)? {
+        line_no += 1;
+        if line_no < start || line_no > end {
+            // skipped line; nothing buffered
+            if line_no > end {
+                break;
+            }
             continue;
         }
-        let line = format!("{idx:>5}: {}\n", lines[idx - 1]);
-        if out.len() + line.len() > ctx.max_read_bytes {
+        let formatted = format!("{line_no:>5}: {line}\n");
+        if out.len() + formatted.len() > ctx.max_read_bytes {
             out.push_str("... [truncated]\n");
             break;
         }
-        out.push_str(&line);
+        out.push_str(&formatted);
     }
 
     Ok(ToolOutput::ok(out))
@@ -538,6 +606,137 @@ fn write_file(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, ToolErr
 
 const DEFAULT_MAX_SEARCH_RESULTS: usize = 50;
 const MAX_LIST_ENTRIES: usize = 500;
+const SEARCH_TIMEOUT_SECS: u64 = 20;
+const GIT_TIMEOUT_SECS: u64 = 30;
+const MAX_SEARCH_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_LINE_BYTES: usize = 64 * 1024;
+
+struct BoundedChildOutput {
+    status_code: Option<i32>,
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    timed_out: bool,
+}
+
+fn run_child_bounded(
+    mut cmd: Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<BoundedChildOutput, ToolError> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| ToolError::Command(e.to_string()))?;
+
+    let budget = Arc::new(AtomicUsize::new(max_bytes.max(1024)));
+    let spawn_reader = |mut pipe: Box<dyn Read + Send>, budget: Arc<AtomicUsize>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                match pipe.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        // Always drain to avoid blocking the child, but only store up to budget.
+                        let mut remaining = budget.load(Ordering::Relaxed);
+                        while remaining > 0 {
+                            let take = remaining.min(n);
+                            match budget.compare_exchange(
+                                remaining,
+                                remaining - take,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            ) {
+                                Ok(_) => {
+                                    buf.extend_from_slice(&tmp[..take]);
+                                    break;
+                                }
+                                Err(r) => remaining = r,
+                            }
+                        }
+                    }
+                }
+            }
+            buf
+        })
+    };
+
+    let out_handle = child
+        .stdout
+        .take()
+        .map(|s| spawn_reader(Box::new(s), budget.clone()));
+    let err_handle = child
+        .stderr
+        .take()
+        .map(|s| spawn_reader(Box::new(s), budget.clone()));
+
+    let started = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        if started.elapsed() >= timeout {
+            timed_out = true;
+            kill_child_tree(&mut child);
+            break child.wait();
+        }
+        match child
+            .try_wait()
+            .map_err(|e| ToolError::Command(e.to_string()))?
+        {
+            Some(st) => break Ok(st),
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+
+    let stdout = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let status = status.map_err(|e| ToolError::Command(e.to_string()))?;
+    Ok(BoundedChildOutput {
+        status_code: status.code(),
+        success: status.success(),
+        stdout,
+        stderr,
+        timed_out,
+    })
+}
+
+fn cap_joined_hits(hits: Vec<String>, max_bytes: usize) -> String {
+    if hits.is_empty() {
+        return "No matches found.".to_string();
+    }
+    let mut out = String::new();
+    for (i, hit) in hits.iter().enumerate() {
+        let needed = hit.len() + if i == 0 { 0 } else { 1 };
+        if out.len() + needed > max_bytes && !out.is_empty() {
+            out.push_str("\n... [truncated]");
+            return out;
+        }
+        if i > 0 {
+            out.push('\n');
+        }
+        // If a single hit is bigger than max_bytes and out is empty, truncate it.
+        if hit.len() > max_bytes && out.len() == hit.len() {
+            // shouldn't happen given logic, but be safe
+        }
+        if out.is_empty() && hit.len() > max_bytes {
+            let mut end = max_bytes;
+            while end > 0 && !hit.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push_str(&hit[..end]);
+            out.push_str("\n... [truncated]");
+            return out;
+        }
+        out.push_str(hit);
+    }
+    out
+}
 
 fn search_code(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
     let query = req_str(args, "query")?;
@@ -551,9 +750,11 @@ fn search_code(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError>
         return Ok(ToolOutput::ok("No matches found."));
     }
     let search_root = resolve_confined(&ctx.workspace_root, rel_root)?;
+    let output_limit = ctx.max_read_bytes.max(MAX_SEARCH_OUTPUT_BYTES);
 
     // Prefer ripgrep when installed (automatically respects .gitignore).
-    if let Ok(output) = Command::new("rg")
+    let mut rg_cmd = Command::new("rg");
+    rg_cmd
         .args([
             "--line-number",
             "--no-heading",
@@ -567,30 +768,57 @@ fn search_code(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError>
         .arg(query)
         .arg("--")
         .arg(&search_root)
-        .current_dir(&ctx.workspace_root)
-        .output()
-        && (output.status.success() || output.status.code() == Some(1))
-    {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let root_str = ctx.workspace_root.to_string_lossy();
-        let hits: Vec<String> = stdout
-            .lines()
-            .take(max_results)
-            .map(|l| {
-                l.strip_prefix(root_str.as_ref())
-                    .map(|r| r.trim_start_matches('/').to_string())
-                    .unwrap_or_else(|| l.to_string())
-            })
-            .collect();
-        return if hits.is_empty() {
-            Ok(ToolOutput::ok("No matches found."))
-        } else {
-            Ok(ToolOutput::ok(hits.join("\n")))
-        };
+        .current_dir(&ctx.workspace_root);
+    match run_child_bounded(rg_cmd, Duration::from_secs(SEARCH_TIMEOUT_SECS), output_limit) {
+        Ok(out) => {
+            if out.timed_out {
+                return Ok(ToolOutput {
+                    ok: false,
+                    text: format!("[timeout] search exceeded {}s and was killed", SEARCH_TIMEOUT_SECS),
+                    diff: None,
+                    changed_files: Vec::new(),
+                    file_diffs: Vec::new(),
+                });
+            }
+            // rg exit 0 = matches, 1 = no matches; other codes mean error (fall back).
+            if out.success || out.status_code == Some(1) {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let root_str = ctx.workspace_root.to_string_lossy();
+                let hits: Vec<String> = stdout
+                    .lines()
+                    .take(max_results)
+                    .map(|l| {
+                        l.strip_prefix(root_str.as_ref())
+                            .map(|r| r.trim_start_matches('/').to_string())
+                            .unwrap_or_else(|| l.to_string())
+                    })
+                    .collect();
+                return Ok(ToolOutput::ok(cap_joined_hits(hits, output_limit)));
+            }
+            // rg failed (bad args / binary issue etc.) -> fall back to walker
+        }
+        Err(_) => {
+            // rg not available or failed to spawn -> fall back
+        }
     }
 
+    search_code_fallback(ctx, &search_root, query, max_results, output_limit, max_file_bytes_for(ctx))
+}
+
+fn max_file_bytes_for(ctx: &ToolContext) -> usize {
+    ctx.max_read_bytes.max(1024 * 1024)
+}
+
+fn search_code_fallback(
+    ctx: &ToolContext,
+    search_root: &Path,
+    query: &str,
+    max_results: usize,
+    output_limit: usize,
+    max_file_bytes: usize,
+) -> Result<ToolOutput, ToolError> {
     let mut hits = Vec::new();
-    for entry in WalkDir::new(&search_root)
+    for entry in WalkDir::new(search_root)
         .into_iter()
         .filter_entry(|e| !is_ignored_dir(e.path()))
         .flatten()
@@ -598,25 +826,41 @@ fn search_code(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError>
         if !entry.file_type().is_file() {
             continue;
         }
-        let Ok(content) = fs::read_to_string(entry.path()) else {
+        // Skip large files and binary/invalid-UTF-8 files in fallback.
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.len() > max_file_bytes as u64 {
             continue;
+        }
+        let mut bytes = Vec::new();
+        let mut f = match fs::File::open(entry.path()) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        if f.read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+            continue;
+        }
+        let content = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(_) => continue,
         };
         let rel = display_rel(&ctx.workspace_root, entry.path());
         for (i, line) in content.lines().enumerate() {
             if line.contains(query) {
                 hits.push(format!("{rel}:{}: {}", i + 1, line.trim()));
                 if hits.len() >= max_results {
-                    return Ok(ToolOutput::ok(hits.join("\n")));
+                    return Ok(ToolOutput::ok(cap_joined_hits(hits, output_limit)));
                 }
             }
         }
     }
 
-    if hits.is_empty() {
-        Ok(ToolOutput::ok("No matches found."))
-    } else {
-        Ok(ToolOutput::ok(hits.join("\n")))
-    }
+    Ok(ToolOutput::ok(cap_joined_hits(hits, output_limit)))
 }
 
 fn list_dir(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
@@ -703,10 +947,7 @@ pub fn run_command_with_cancel(
     args: &Value,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<ToolOutput, ToolError> {
-    use std::io::Read;
-    use std::process::Stdio;
     use std::sync::atomic::Ordering;
-    use std::time::{Duration, Instant};
 
     let command = req_str(args, "command")?;
     let mut cmd = Command::new("sh");
@@ -866,25 +1107,54 @@ fn git_ops(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
         }
     };
 
-    let output = Command::new("git")
-        .current_dir(&ctx.workspace_root)
-        .args(git_args)
-        .output()
-        .map_err(|e| ToolError::Command(e.to_string()))?;
+    let mut cmd = Command::new("git");
+    cmd.current_dir(&ctx.workspace_root).args(git_args);
+    let max_bytes = ctx.max_command_bytes.max(1024);
+    let out = run_child_bounded(cmd, Duration::from_secs(GIT_TIMEOUT_SECS), max_bytes)?;
 
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    if out.timed_out {
+        return Ok(ToolOutput {
+            ok: false,
+            text: format!("[timeout] git {op} exceeded {}s and was killed", GIT_TIMEOUT_SECS),
+            diff: None,
+            changed_files: Vec::new(),
+            file_diffs: Vec::new(),
+        });
+    }
+
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    let err_str = String::from_utf8_lossy(&out.stderr);
+    if !err_str.is_empty() {
+        text.push_str(&err_str);
+    }
+    if text.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str("\n... [truncated]");
+    }
+
+    let diff = if op == "diff" {
+        let mut d = String::from_utf8_lossy(&out.stdout).to_string();
+        if d.len() > max_bytes {
+            let mut end = max_bytes;
+            while end > 0 && !d.is_char_boundary(end) {
+                end -= 1;
+            }
+            d.truncate(end);
+            d.push_str("\n... [truncated]");
+        }
+        Some(d)
+    } else {
+        None
+    };
+
     Ok(ToolOutput {
-        ok: output.status.success(),
+        ok: out.success,
         text,
-        diff: if op == "diff" {
-            Some(String::from_utf8_lossy(&output.stdout).to_string())
-        } else {
-            None
-        },
+        diff,
         changed_files: Vec::new(),
         file_diffs: Vec::new(),
     })
@@ -1438,6 +1708,128 @@ mod tests {
         assert_eq!(out2.file_diffs.len(), 2);
         assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "a1\n");
         assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "b1\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_file_line_range_cap_and_lossy_utf8() {
+        let dir = temp_workspace("read_file_hardening");
+        let mut ctx = ToolContext::new(dir.clone(), "main");
+        // basic line range
+        fs::write(dir.join("a.txt"), "l1\nl2\nl3\nl4\n").unwrap();
+        let out = execute_tool(&mut ctx, "read_file", &json!({"path":"a.txt","start_line":2,"end_line":3})).unwrap();
+        assert!(out.ok);
+        assert!(out.text.contains("2: l2"));
+        assert!(out.text.contains("3: l3"));
+        assert!(!out.text.contains("1: l1"));
+        assert!(!out.text.contains("4: l4"));
+
+        // byte cap still works
+        ctx.max_read_bytes = 20;
+        let out2 = execute_tool(&mut ctx, "read_file", &json!({"path":"a.txt"})).unwrap();
+        assert!(out2.text.contains("[truncated]"));
+        ctx.max_read_bytes = 128 * 1024;
+
+        // invalid UTF-8 returns lossy content (no error)
+        fs::write(dir.join("bin.txt"), [b'o', b'k', b'-', 0xff, 0xfe, b'-', b'\n', b'e', b'n', b'd']).unwrap();
+        let out3 = execute_tool(&mut ctx, "read_file", &json!({"path":"bin.txt"})).unwrap();
+        assert!(out3.ok);
+        assert!(out3.text.contains("ok-"));
+        assert!(out3.text.contains("end"));
+        // should contain replacement char U+FFFD
+        assert!(out3.text.contains('\u{FFFD}'));
+
+        // over-long single line is truncated/marked and doesn't blow memory
+        let long = "x".repeat(MAX_LINE_BYTES + 5000);
+        let mut content = String::new();
+        content.push_str("head\n");
+        content.push_str(&long);
+        content.push_str("\ntail\n");
+        fs::write(dir.join("long.txt"), content.as_bytes()).unwrap();
+        let out4 = execute_tool(&mut ctx, "read_file", &json!({"path":"long.txt"})).unwrap();
+        assert!(out4.ok);
+        assert!(out4.text.contains("head"));
+        assert!(out4.text.contains("... [line truncated]"));
+        assert!(out4.text.contains("tail"));
+        // the truncated line should not contain the full long payload
+        assert!(out4.text.len() < MAX_LINE_BYTES + 500);
+
+        // start_line beyond EOF yields empty output as before
+        let out5 = execute_tool(&mut ctx, "read_file", &json!({"path":"a.txt","start_line":999})).unwrap();
+        assert!(out5.ok);
+        assert_eq!(out5.text, "");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_code_fallback_skips_binary_huge_and_caps_output() {
+        let dir = temp_workspace("search_fallback");
+        let mut ctx = ToolContext::new(dir.clone(), "main");
+        ctx.max_read_bytes = 300; // small cap for output
+        fs::create_dir_all(dir.join("d")).unwrap();
+        // many matches to force cap
+        for i in 0..40 {
+            fs::write(dir.join("d").join(format!("f{i}.txt")), format!("needle line {i}\n")).unwrap();
+        }
+        // binary file with match bytes should be skipped
+        fs::write(dir.join("d").join("bin.dat"), [b'n', b'e', b'e', b'd', b'l', b'e', 0u8, b'x']).unwrap();
+        // huge file should be skipped (bigger than max(max_read_bytes,1MiB) -> 1MiB)
+        let huge = "needle ".repeat(200_000); // ~1.4MB
+        fs::write(dir.join("d").join("huge.txt"), huge.as_bytes()).unwrap();
+
+        let out = search_code_fallback(&ctx, &dir.join("d"), "needle", 100, 300, max_file_bytes_for(&ctx)).unwrap();
+        assert!(out.ok);
+        // output should be capped
+        assert!(out.text.len() <= 340); // some slack for marker
+        assert!(out.text.contains("needle"));
+        // binary file should not appear
+        assert!(!out.text.contains("bin.dat"));
+        // huge file should not appear
+        assert!(!out.text.contains("huge.txt"));
+
+        // max_results respected
+        let out2 = search_code_fallback(&ctx, &dir.join("d"), "needle", 3, 10_000, max_file_bytes_for(&ctx)).unwrap();
+        let hit_lines: Vec<&str> = out2.text.lines().filter(|l| l.contains("needle")).collect();
+        assert!(hit_lines.len() <= 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_child_timeout_kills_and_returns_promptly() {
+        let started = std::time::Instant::now();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg("sleep 5");
+        let out = run_child_bounded(cmd, std::time::Duration::from_millis(100), 1024).unwrap();
+        let elapsed = started.elapsed();
+        assert!(out.timed_out, "should have timed out");
+        assert!(elapsed < std::time::Duration::from_secs(2), "should return promptly, took {:?}", elapsed);
+    }
+
+    #[test]
+    fn git_ops_status_on_temp_repo() {
+        let dir = temp_workspace("git_ops");
+        // init a local repo; no network/config required for status
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&dir)
+            .output();
+        if init.is_err() || !init.as_ref().unwrap().status.success() {
+            let _ = fs::remove_dir_all(&dir);
+            eprintln!("skipping git_ops_status_on_temp_repo: git not available");
+            return;
+        }
+        fs::write(dir.join("f.txt"), "hello\n").unwrap();
+        let mut ctx = ToolContext::new(dir.clone(), "main");
+        let out = execute_tool(&mut ctx, "git_ops", &json!({"op":"status"})).unwrap();
+        // Should complete (no timeout) and show the file
+        assert!(out.ok);
+        assert!(out.text.contains("f.txt"));
+        // diff/log should also not hang/error unexpectedly
+        let out2 = execute_tool(&mut ctx, "git_ops", &json!({"op":"log"})).unwrap();
+        // empty repo may have no commits -> ok may be false, but should not timeout
+        assert!(!out2.text.contains("[timeout]"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
