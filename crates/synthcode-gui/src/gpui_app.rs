@@ -13,7 +13,33 @@ pub struct WorkbenchView {
 }
 
 impl WorkbenchView {
-    pub fn new(state: GuiWorkbenchState, handle: Option<FrontendHandle>) -> Self {
+    pub fn new(
+        state: GuiWorkbenchState,
+        handle: Option<FrontendHandle>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // Poll worker events periodically so live tokens/diffs/subagents repaint automatically.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        let before_len = view.state.timeline.len() + view.state.diffs.len() + view.state.subagents.len();
+                        view.drain_events();
+                        let after_len = view.state.timeline.len() + view.state.diffs.len() + view.state.subagents.len();
+                        if after_len != before_len {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
         Self { state, handle }
     }
 
@@ -230,7 +256,7 @@ pub fn launch_workbench(state: GuiWorkbenchState, handle: Option<FrontendHandle>
             let initial = state.clone();
             let fe = handle;
             gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(|_| WorkbenchView::new(initial, fe))
+                cx.new(|cx| WorkbenchView::new(initial, fe, cx))
             })
             .detach_and_log_err(cx);
         });

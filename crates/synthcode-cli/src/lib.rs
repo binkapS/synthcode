@@ -182,9 +182,14 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 let cmd_queue: std::sync::Arc<
                     std::sync::Mutex<Vec<synthcode_channels::HarnessCommand>>,
                 > = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let shared_cancel = std::sync::Arc::new(AtomicBool::new(false));
+                let bearer_token = std::env::var("SYNTHCODE_WEBUI_TOKEN")
+                    .ok()
+                    .filter(|t| !t.trim().is_empty());
 
                 let worker_queue = std::sync::Arc::clone(&cmd_queue);
                 let worker_hub = hub.clone();
+                let worker_cancel = std::sync::Arc::clone(&shared_cancel);
                 let worker_cfg = cfg.clone();
                 let worker_ws = workspace.clone();
                 let worker_provider = provider.clone();
@@ -201,7 +206,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                         ) else {
                             return;
                         };
-                        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+                        let cancel = worker_cancel;
                         let mut allowed_session_tools: std::collections::HashSet<String> =
                             std::collections::HashSet::new();
                         loop {
@@ -316,7 +321,14 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                     })?;
 
                 eprintln!("synthcode WebUI listening on http://{bind_addr}");
-                synthcode_webui::serve_blocking(&bind_addr, cfg, hub, cmd_queue)?;
+                synthcode_webui::serve_blocking(
+                    &bind_addr,
+                    cfg,
+                    hub,
+                    cmd_queue,
+                    shared_cancel,
+                    bearer_token,
+                )?;
                 return Ok(0);
             }
             #[cfg(not(feature = "webui"))]
@@ -511,7 +523,13 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             return Ok(0);
         }
         "undo" => {
-            println!("Session snapshots are in-memory per interactive turn; use 'git diff' or 'git checkout -- <file>' outside an active session, or Ctrl+U / Undo button inside TUI, WebUI, or GUI.");
+            match synthcode_tools::snapshot::SnapshotStore::restore_persisted_last() {
+                Ok(path) => println!("Reverted {}", path.display()),
+                Err(e) => {
+                    eprintln!("undo failed: {e}");
+                    return Ok(1);
+                }
+            }
             return Ok(0);
         }
         "resume" => {

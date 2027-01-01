@@ -383,6 +383,7 @@ fn edit_file(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, ToolErro
     }
 
     ctx.snapshots.record(ctx.turn_id, &path)?;
+    let _ = ctx.snapshots.persist_last();
     atomic_write(&path, new.as_bytes())?;
 
     let rel = display_rel(&ctx.workspace_root, &path);

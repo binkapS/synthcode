@@ -240,7 +240,23 @@ pub mod terminal_ui {
                     chunks[0],
                 );
 
-                let body_text = if state.show_diff && !state.diffs.is_empty() {
+                let body_text = if let Some(pending) = &state.pending_approval {
+                    format!(
+                        "APPROVAL REQUIRED\nReason: {}\nPreview: {}\n\n[y] Allow once   [a] Allow session   [n] Deny",
+                        pending.reason, pending.preview
+                    )
+                } else if state.show_voices {
+                    state
+                        .voice_catalog
+                        .iter()
+                        .map(|v| {
+                            let mark = if v.id == state.active_voice { "*" } else { " " };
+                            let cache = if v.cached { "cached" } else { "remote" };
+                            format!("{mark} {:<26} {:?} ({cache})", v.id, v.group)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else if state.show_diff && !state.diffs.is_empty() {
                     state
                         .diffs
                         .iter()
@@ -255,7 +271,15 @@ pub mod terminal_ui {
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
-                let title = if state.show_diff { "Diffs" } else { "Timeline" };
+                let title = if state.pending_approval.is_some() {
+                    "Approval"
+                } else if state.show_voices {
+                    "Phonon Voices (Ctrl+V)"
+                } else if state.show_diff {
+                    "Diffs (Ctrl+D)"
+                } else {
+                    "Timeline"
+                };
                 f.render_widget(
                     Paragraph::new(body_text)
                         .wrap(Wrap { trim: false })
@@ -288,6 +312,7 @@ pub mod terminal_ui {
                         break;
                     }
                     KeyCode::Char('d') if ctrl => state.toggle_diff(),
+                    KeyCode::Char('v') if ctrl => state.show_voices = !state.show_voices,
                     KeyCode::Char('m') if ctrl => {
                         state.toggle_mute();
                         let _ = handle.cmd_tx.send(HarnessCommand::SetVoice {

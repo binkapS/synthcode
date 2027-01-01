@@ -396,11 +396,16 @@ fn list_workspace_files() -> Vec<String> {
 }
 
 /// Runs the embedded WebUI HTTP server bound strictly to `127.0.0.1` by default.
+/// Flips `cancel_flag` immediately on `CancelTurn` without waiting for the worker thread.
+/// When `bearer_token` is `Some`, every API endpoint requires `Authorization: Bearer <token>`
+/// (or `?token=<token>` for `EventSource` / audio).
 pub fn serve_blocking(
     bind_addr: &str,
     cfg: Config,
     hub: EventHub,
     on_command: Arc<Mutex<Vec<HarnessCommand>>>,
+    cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+    bearer_token: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let server = tiny_http::Server::http(bind_addr).map_err(|e| e.to_string())?;
     let token = generate_session_token();
@@ -410,7 +415,37 @@ pub fn serve_blocking(
     let voices_json = serde_json::to_string(&catalog::list_catalog(&voices_dir))?;
 
     for mut req in server.incoming_requests() {
-        let url = req.url().split('?').next().unwrap_or("/");
+        let raw_url = req.url().to_string();
+        let (url, query) = raw_url
+            .split_once('?')
+            .unwrap_or((raw_url.as_str(), ""));
+
+        // Enforce bearer token on all API routes when remote auth is enabled.
+        if let Some(expected) = &bearer_token
+            && url.starts_with("/api/")
+        {
+            let header_ok = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Authorization"))
+                .is_some_and(|h| {
+                    h.value
+                        .as_str()
+                        .strip_prefix("Bearer ")
+                        .is_some_and(|t| t == expected)
+                });
+            let query_ok = query
+                .split('&')
+                .any(|kv| kv.strip_prefix("token=").is_some_and(|t| t == expected));
+            if !header_ok && !query_ok {
+                let _ = req.respond(
+                    tiny_http::Response::from_string(r#"{"ok":false,"error":"unauthorized"}"#)
+                        .with_status_code(401),
+                );
+                continue;
+            }
+        }
+
         match (req.method().as_str(), url) {
             ("GET", "/") | ("GET", "/index.html") => {
                 let resp = tiny_http::Response::from_string(html_with_token.clone())
@@ -523,7 +558,10 @@ pub fn serve_blocking(
                 let _ = req.as_reader().take(256 * 1024).read_to_string(&mut body);
                 match serde_json::from_str::<HarnessCommand>(&body) {
                     Ok(cmd) => {
-                        if matches!(cmd, HarnessCommand::CancelTurn | HarnessCommand::StopSpeech) {
+                        if matches!(cmd, HarnessCommand::CancelTurn) {
+                            cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                            hub.flush_audio();
+                        } else if matches!(cmd, HarnessCommand::StopSpeech) {
                             hub.flush_audio();
                         }
                         on_command.lock().expect("cmd queue").push(cmd);

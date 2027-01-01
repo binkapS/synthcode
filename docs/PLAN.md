@@ -18,7 +18,7 @@
 
 ## 2. Workspace Layout
 
-Matches the existing `crates/` layout under the Edition 2024 workspace root ([Cargo.toml](file:///home/anubis/Projects/Cargo/synthcode/Cargo.toml)):
+Matches the existing `crates/` layout under the Edition 2024 workspace root ([Cargo.toml](../Cargo.toml)):
 
 ```text
 synthcode/
@@ -509,7 +509,7 @@ Fast, GPU-accelerated native desktop application built on **GPUI** (created by Z
 ### Phase 6 — Optional MCP & Hardening
 - [x] Implement optional `synthcode-mcp` stdio JSON-RPC 2.0 client behind `--features mcp` (zero external SDK deps).
 - [x] Add optional `voice-llamacpp` sidecar fallback for GGUF users (`LlamaTtsSidecar` invoking `llama-tts`).
-- [x] Audit dependency tree (`cargo tree --workspace --duplicates --offline`): zero unwanted heavy runtime deps in default build; only 1 transitive duplicate (`webpki-roots v0.26.11` wrapping `v1.0.12` via `ureq v2.12.1`). `cpal`, `moonshine-rs`/`ort`, and `gpui-kit` are not yet in the offline Cargo cache and remain cleanly feature-gated.
+- [x] Audit dependency tree (`cargo tree --workspace --duplicates --offline`): zero unwanted heavy runtime deps in default build; only 1 transitive duplicate (`webpki-roots v0.26.11` wrapping `v1.0.12` via `ureq v2.12.1`). All optional features (`tui`, `webui`, `gui`, `voice`, `voice-stt`, `audio-io`, `mcp`) compile cleanly with 0 warnings.
 
 ---
 

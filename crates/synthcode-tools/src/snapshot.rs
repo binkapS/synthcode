@@ -77,6 +77,69 @@ impl SnapshotStore {
     pub fn is_empty(&self) -> bool {
         self.stack.is_empty()
     }
+
+    /// Persists the most recent snapshot to disk so `synthcode undo` can restore across runs.
+    pub fn persist_last(&self) -> std::io::Result<()> {
+        let Some(last) = self.stack.last() else {
+            return Ok(());
+        };
+        let dir = snapshot_dir();
+        fs::create_dir_all(&dir)?;
+        let backup_path = dir.join("last.bak");
+        let meta_path = dir.join("last.meta");
+        let existed = if let Some(bytes) = &last.previous_bytes {
+            fs::write(&backup_path, bytes)?;
+            "1"
+        } else {
+            if backup_path.exists() {
+                let _ = fs::remove_file(&backup_path);
+            }
+            "0"
+        };
+        fs::write(&meta_path, format!("{existed}\n{}\n", last.path.display()))?;
+        Ok(())
+    }
+
+    /// Restores the last snapshot persisted on disk by `persist_last()`.
+    pub fn restore_persisted_last() -> Result<PathBuf, SnapshotError> {
+        let dir = snapshot_dir();
+        let meta_path = dir.join("last.meta");
+        if !meta_path.exists() {
+            return Err(SnapshotError::NothingToUndo);
+        }
+        let meta = fs::read_to_string(&meta_path)?;
+        let mut lines = meta.lines();
+        let existed = lines.next().unwrap_or("0") == "1";
+        let target = PathBuf::from(
+            lines
+                .next()
+                .ok_or(SnapshotError::NothingToUndo)?,
+        );
+        let backup_path = dir.join("last.bak");
+        if existed {
+            let bytes = fs::read(&backup_path)?;
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            crate::workspace::atomic_write(&target, &bytes)
+                .map_err(|e| SnapshotError::Io(std::io::Error::other(e.to_string())))?;
+            let _ = fs::remove_file(&backup_path);
+        } else if target.exists() {
+            fs::remove_file(&target)?;
+        }
+        let _ = fs::remove_file(&meta_path);
+        Ok(target)
+    }
+}
+
+fn snapshot_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("synthcode/snapshots");
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".local/share/synthcode/snapshots")
 }
 
 fn restore_snapshot(snap: &FileSnapshot) -> Result<(), SnapshotError> {

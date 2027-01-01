@@ -26,7 +26,12 @@ pub fn download_file(
     }
 
     let tmp_path = dest.with_extension("download.tmp");
-    let resp = ureq::get(url)
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(15))
+        .timeout_read(std::time::Duration::from_secs(120))
+        .build();
+    let resp = agent
+        .get(url)
         .call()
         .map_err(|e| std::io::Error::other(format!("download failed for {url}: {e}")))?;
 
@@ -39,17 +44,24 @@ pub fn download_file(
     let mut buf = [0u8; 32 * 1024];
     let mut downloaded: u64 = 0;
 
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let copy_res = (|| -> std::io::Result<()> {
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            downloaded += n as u64;
+            on_progress(downloaded, total);
         }
-        out.write_all(&buf[..n])?;
-        downloaded += n as u64;
-        on_progress(downloaded, total);
-    }
-    out.sync_all()?;
+        out.sync_all()?;
+        Ok(())
+    })();
     drop(out);
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
 
     if let Some(sha) = expected_sha256 {
         if let Err(err) = verify_file_sha256(&tmp_path, sha) {
