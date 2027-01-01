@@ -3,6 +3,9 @@
 //! `GuiWorkbenchState` holds the dockable workbench state and applies `HarnessEvent`
 //! updates identically to CLI/TUI/WebUI. Enable `--features gpui-native` to link GPUI.
 
+#[cfg(feature = "gpui-kit")]
+pub mod gpui_app;
+
 use std::collections::BTreeMap;
 use synthcode_channels::{HarnessEvent, SttStatus, VoiceStatus};
 use synthcode_config::PermissionMode;

@@ -3,11 +3,17 @@
 //! - STT: Moonshine ONNX (`moonshine-base` default).
 
 pub mod audio;
+#[cfg(feature = "cpal")]
+pub mod audio_io;
 pub mod cache;
 pub mod catalog;
 pub mod download;
 pub mod filter;
 pub mod llamacpp;
+#[cfg(feature = "moonshine-rs")]
+pub mod moonshine;
+#[cfg(feature = "phonon-native")]
+pub mod phonon;
 pub mod worker;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

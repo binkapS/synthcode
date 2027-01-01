@@ -484,10 +484,10 @@ Fast, GPU-accelerated native desktop application built on **GPUI** (created by Z
 
 ### Phase 2 — Voice Engine (Phonon TTS + Catalog + Moonshine STT)
 - [x] Implement `synthcode-voice` `TtsEngine` & `SttEngine` traits, model cache manager, explicit Hugging Face downloader (`download.rs`, atomic writes + SHA-256 verification + offline guard).
-- [x] Add dedicated background TTS streaming worker thread (`TtsWorker` in `worker.rs`) with instant `BargeInController` cancellation *(optional `phonon-native` `ptts 0.4.2` feature wired; live model-load test requires downloaded weights)*.
+- [x] Add dedicated background TTS streaming worker thread (`TtsWorker` in `worker.rs`) and `PhononNativeEngine` (`phonon.rs`, `--features phonon-native` using `ptts 0.4.2`, builds with 0 warnings) with instant `BargeInController` cancellation.
 - [x] Index **`gradium/phonon-voices`** (US, UK, Character, and Custom `.safetensors` catalog selection with default **`Zoey`**; `synthcode voice download [--voice <NAME>]` implemented).
 - [x] Implement Code-to-Speech normalizer + sentence chunker + verbosity modes (`off`/`alerts`/`summary`/`full`).
-- [ ] Integrate **Moonshine** STT (`moonshine-rs` / ONNX Runtime behind `--features voice-stt`) with `cpal` 16 kHz mic capture *(crates not present in offline Cargo cache; pure-Rust 16 kHz resampler, energy VAD, WAV writer, and `BargeInController` implemented)*.
+- [x] Integrate **Moonshine** STT (`moonshine.rs`, `--features moonshine-rs` using `moonshine-rs 0.2.9`, `ModelArch::Base` default) and `cpal` audio device discovery (`audio_io.rs`, `--features cpal` using `cpal 0.18.2`), plus pure-Rust 16 kHz resampler, energy VAD, WAV writer, and `BargeInController`.
 - [x] Add `synthcode voice list|info|download|normalize` CLI commands.
 - **Exit criteria:** Streaming Phonon TTS plays catalog voices cleanly with low TTFA and summarizes diffs; Moonshine transcribes local speech into prompts and interrupts TTS immediately on barge-in.
 
@@ -502,7 +502,7 @@ Fast, GPU-accelerated native desktop application built on **GPUI** (created by Z
 - **Exit criteria:** Single binary serves the WebUI with zero external runtime; live edits, diffs, approvals, subagents, and voice I/O work in-browser.
 
 ### Phase 5 — Native GUI Interface (GPUI + `gpui-kit`)
-- [x] Build `synthcode-gui` workbench (`GuiWorkbenchState` reducer + optional `gpui` 0.3.0 `--features gpui-native` gate; `gpui-kit` integration pending once cached).
+- [x] Build `synthcode-gui` workbench (`GuiWorkbenchState` reducer + `gpui_app.rs` under `--features gpui-kit` using `gpui-kit 1.2.0` + optional `gpui 0.3.0` `--features gpui-native`).
 - [x] Add dockable sidebar/bottom-drawer/command-palette/voice-modal state, subagents tree, unified/split diff toggle, Phonon voice catalog, Moonshine STT state, and live PCM RMS amplitude meter.
 - **Exit criteria:** Native GPU-accelerated desktop app launches fast, renders crisp diffs, handles approvals/undo/subagents, and supports full Phonon + Moonshine voice I/O without Electron.
 
