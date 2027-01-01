@@ -171,7 +171,9 @@ impl Render for WorkbenchView {
         } else {
             self.state.diffs.is_empty()
         };
-        let prompt_line = if self.state.prompt_text.is_empty() {
+        let prompt_line = if let Some(p) = &self.state.pending_approval {
+            format!("APPROVAL: {} — {} [y=once a=session n=deny]", p.reason, p.preview.chars().take(120).collect::<String>())
+        } else if self.state.prompt_text.is_empty() {
             "Describe the change you want to make…".to_string()
         } else {
             format!("{}_", self.state.prompt_text)
@@ -186,6 +188,39 @@ impl Render for WorkbenchView {
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
                 let key = event.keystroke.key.as_str();
                 let ctrl = event.keystroke.modifiers.control;
+                if let Some(pending) = view.state.pending_approval.clone() {
+                    match key {
+                        "y" | "Y" => {
+                            view.send(HarnessCommand::ApproveToolCall {
+                                call_id: pending.call_id,
+                                decision: synthcode_channels::ApprovalDecision::AllowOnce,
+                            });
+                            view.state.pending_approval = None;
+                            view.state.timeline.push("[approval] allowed once".to_string());
+                        }
+                        "a" | "A" => {
+                            view.send(HarnessCommand::ApproveToolCall {
+                                call_id: pending.call_id,
+                                decision: synthcode_channels::ApprovalDecision::AllowSession,
+                            });
+                            view.state.pending_approval = None;
+                            view.state.timeline.push("[approval] allowed for session".to_string());
+                        }
+                        "n" | "N" | "escape" => {
+                            view.send(HarnessCommand::ApproveToolCall {
+                                call_id: pending.call_id,
+                                decision: synthcode_channels::ApprovalDecision::Deny {
+                                    reason: "denied by user".to_string(),
+                                },
+                            });
+                            view.state.pending_approval = None;
+                            view.state.timeline.push("[approval] denied".to_string());
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                    return;
+                }
                 match key {
                     "escape" => {
                         view.send(HarnessCommand::CancelTurn);

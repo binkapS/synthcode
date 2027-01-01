@@ -33,6 +33,13 @@ pub struct GuiSubagentNode {
 }
 
 #[derive(Debug, Clone)]
+pub struct GuiPendingApproval {
+    pub call_id: String,
+    pub reason: String,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct GuiWorkbenchState {
     pub workspace: String,
     pub provider: String,
@@ -55,6 +62,8 @@ pub struct GuiWorkbenchState {
     pub diffs: BTreeMap<String, String>,
     pub subagents: BTreeMap<String, GuiSubagentNode>,
     pub voice_catalog: Vec<VoiceEntry>,
+    pub pending_approval: Option<GuiPendingApproval>,
+    pub turn_active: bool,
 }
 
 impl GuiWorkbenchState {
@@ -85,11 +94,32 @@ impl GuiWorkbenchState {
             diffs: BTreeMap::new(),
             subagents: BTreeMap::new(),
             voice_catalog: catalog::builtin_voices(),
+            pending_approval: None,
+            turn_active: false,
         }
     }
 
     pub fn apply_event(&mut self, event: &HarnessEvent) {
         match event {
+            HarnessEvent::TurnStarted { .. } => {
+                self.turn_active = true;
+                self.pending_approval = None;
+            }
+            HarnessEvent::TurnFinished { summary, .. } => {
+                self.turn_active = false;
+                self.pending_approval = None;
+                if !summary.is_empty() {
+                    self.timeline.push(format!("[done] {summary}"));
+                }
+            }
+            HarnessEvent::ApprovalRequired { call_id, reason, preview } => {
+                self.pending_approval = Some(GuiPendingApproval {
+                    call_id: call_id.clone(),
+                    reason: reason.clone(),
+                    preview: preview.clone(),
+                });
+                self.timeline.push(format!("[approval] {reason}"));
+            }
             HarnessEvent::TokenDelta { text, .. } => {
                 if let Some(last) = self.timeline.last_mut()
                     && !last.starts_with('[')
@@ -155,6 +185,8 @@ impl GuiWorkbenchState {
             }
             HarnessEvent::Error { message, .. } => {
                 self.timeline.push(format!("[error] {message}"));
+                self.turn_active = false;
+                self.pending_approval = None;
             }
             _ => {}
         }
