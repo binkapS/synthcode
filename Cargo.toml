@@ -44,6 +44,10 @@ name = "synthcode"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Minimal-dependency Rust code-editing agent harness with local Phonon TTS, Moonshine STT, subagents, and CLI/TUI/WebUI/GPUI interfaces"
+readme = "README.md"
+keywords = ["coding-agent", "llm", "tts", "gpui", "cli"]
+categories = ["command-line-utilities", "development-tools"]
 
 [features]
 default = []
