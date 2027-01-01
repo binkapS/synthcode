@@ -3,6 +3,8 @@
 > **Goal:** An **Apache 2.0** licensed, fast, minimal-dependency **Rust** code-editing agent harness with first-class local voice output ([`gradium/phonon-31m-en`](https://huggingface.co/gradium/phonon-31m-en) + cataloged [`gradium/phonon-voices`](https://huggingface.co/gradium/phonon-voices)), local voice input (**Moonshine** STT), **subagents**, multi-provider LLM support (OpenAI, Anthropic, Ollama, llama.cpp, vLLM, and custom OpenAI-compatible endpoints), and thin, consistent **CLI, TUI, WebUI, and GPUI desktop GUI** interfaces over one shared event/command protocol.
 
 - **License:** `Apache-2.0` (set in workspace `Cargo.toml` and `LICENSE`, aligned with `gradium/phonon-31m-en`).
+- **Lia-inspired non-UI feature roadmap:** See [LIA_FEATURE_PARITY_PLAN.md](LIA_FEATURE_PARITY_PLAN.md) for the staged capability audit, safety prerequisites, and subagent work split.
+- **Frontend design roadmap:** See [UI_REDESIGN_PLAN.md](UI_REDESIGN_PLAN.md) for the Lia-inspired WebUI, OpenCode-inspired TUI, and Divefall-inspired GPUI plan and implementation lanes.
 
 ---
 

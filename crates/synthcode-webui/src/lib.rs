@@ -16,201 +16,575 @@ use synthcode_channels::{HarnessCommand, HarnessEvent};
 use synthcode_config::Config;
 use synthcode_voice::catalog;
 
-pub const INDEX_HTML: &str = r#"<!doctype html>
+pub const INDEX_HTML: &str = r##"<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>synthcode WebUI</title>
+  <meta name="theme-color" content="#03070c" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <title>Synthcode — Workbench</title>
   <style>
-    :root { --bg: #0f1115; --panel: #171a21; --border: #262b36; --fg: #e6e9ef; --muted: #8b93a7; --accent: #7aa2f7; --ok: #9ece6a; --err: #f7768e; }
-    * { box-sizing: border-box; }
-    body { margin: 0; font: 14px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--fg); height: 100vh; display: flex; flex-direction: column; }
-    header { padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-    main { flex: 1; display: grid; grid-template-columns: 240px 1fr 380px; min-height: 0; }
-    section { border-right: 1px solid var(--border); padding: 12px; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
-    section:last-child { border-right: 0; }
-    h3 { margin: 0; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
-    select, input, button { background: #101318; color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font: inherit; }
-    button { cursor: pointer; background: var(--accent); color: #0b0d12; font-weight: 600; border: 0; }
-    button.secondary { background: #202530; color: var(--fg); }
-    button.danger { background: var(--err); color: #0b0d12; }
-    .pill { font-size: 12px; color: var(--muted); border: 1px solid var(--border); padding: 2px 8px; border-radius: 999px; }
-    ul.list { list-style: none; padding: 0; margin: 0; font-size: 13px; }
-    ul.list li { padding: 3px 6px; border-radius: 4px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    ul.list li:hover { background: #202530; }
-    #timeline { flex: 1; white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: 13px; overflow: auto; }
-    #diffs { flex: 1; white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: 12px; margin: 0; overflow: auto; }
-    #composer { display: flex; gap: 8px; }
-    #composer input { flex: 1; }
-    #approval { border: 1px solid var(--accent); border-radius: 8px; padding: 10px; background: #121620; display: none; gap: 8px; flex-direction: column; }
+    :root { color-scheme:dark; --bg:#0d1013; --panel:#13171b; --raised:#1a2025; --line:#252c33; --text:#edf1f5; --muted:#8995a2; --quiet:#5d6874; --lime:#c8f169; --lime-dim:#a9d94c; --blue:#9ab7ff; --red:#ff817a; --amber:#f3c477; --mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace; --sans:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+    * { box-sizing:border-box; }
+    body { margin:0; height:100vh; min-height:520px; overflow:hidden; background:var(--bg); color:var(--text); font:13px/1.5 var(--sans); }
+    button,input,select { font:inherit; }
+    button { color:inherit; cursor:pointer; }
+    .app { display:grid; grid-template-rows:62px 1fr 29px; height:100%; }
+    .topbar { display:flex; align-items:center; gap:18px; padding:0 22px; border-bottom:1px solid var(--line); background:#111519; box-shadow:0 8px 26px #0002; z-index:2; }
+    .brand { display:flex; align-items:center; gap:10px; min-width:215px; font-weight:700; letter-spacing:.02em; }
+    .brand-mark { width:30px; height:30px; display:grid; place-items:center; border-radius:9px; background:linear-gradient(145deg,#dcff8c,#a4d64c); color:#17200e; font-size:16px; box-shadow:0 3px 14px #b8ef5b25; }
+    .brand small { display:block; margin-top:-3px; color:var(--muted); font-size:10px; font-weight:500; letter-spacing:.1em; }
+    .workspace-name { color:#b6c0b8; font:12px var(--mono); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .top-spacer { flex:1; }
+    .live { display:flex; align-items:center; gap:7px; color:#abb7ad; font-size:11px; }
+    .dot { width:7px; height:7px; background:var(--lime); border-radius:50%; box-shadow:0 0 11px #c8f16988; }
+    .top-actions { display:flex; gap:7px; align-items:center; }
+    select,.btn { border:1px solid var(--line); background:var(--raised); border-radius:7px; padding:8px 11px; color:var(--text); }
+    select { max-width:142px; font-size:11px; }
+    .btn { font-size:11px; transition:background .15s,border-color .15s,transform .15s; }
+    .btn:hover { background:#252d35; border-color:#465363; transform:translateY(-1px); }
+    .btn.primary { color:#17200e; background:var(--lime); border-color:var(--lime); font-weight:700; }
+    .btn.primary:hover { background:#d6ff82; }
+    .btn.stop { color:#ffaaa2; }
+    .layout { min-height:0; display:grid; grid-template-columns:256px minmax(390px,1fr) 320px; }
+    aside,.center { min-height:0; }
+    .sidebar { display:flex; flex-direction:column; gap:22px; padding:21px 14px; border-right:1px solid var(--line); background:#111519; overflow:auto; }
+    .eyebrow { margin:0 9px 10px; color:#737f8c; font-size:9px; font-weight:700; letter-spacing:.15em; text-transform:uppercase; }
+    .project-card { position:relative; margin:0 3px; padding:14px 13px 13px 54px; border:1px solid #303a42; border-radius:10px; background:linear-gradient(135deg,#202a2d,#171d22 74%); }
+    .project-card:before { content:"S"; position:absolute; left:13px; top:14px; display:grid; place-items:center; width:29px; height:29px; border:1px solid #62784a; border-radius:8px; color:var(--lime); background:#293522; font:700 13px var(--mono); }
+    .project-label { color:var(--muted); font-size:10px; }
+    .project-title { margin-top:2px; font-size:13px; font-weight:650; letter-spacing:-.02em; }
+    .project-path { margin-top:5px; color:var(--quiet); font:10px var(--mono); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .search { width:calc(100% - 6px); margin:0 3px 7px; padding:9px 10px; border:1px solid #2a323a; border-radius:7px; outline:0; background:#0d1115; color:var(--text); font-size:11px; }
+    .search:focus,.prompt:focus { border-color:#778b56; }
+    .list { margin:0; padding:0; list-style:none; }
+    .list li { display:flex; align-items:center; gap:8px; min-width:0; margin:1px 3px; padding:6px 8px; border-radius:6px; color:#aab4ac; font-size:11px; cursor:pointer; }
+    .list li:hover { background:#202831; color:var(--text); }
+    .file-icon { width:15px; color:#7f93a5; text-align:center; font:10px var(--mono); }
+    .file-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .voice-line { color:var(--muted); font-size:11px; }
+    .voice-line b { color:#d5ded6; font-weight:550; }
+    .center { display:flex; flex-direction:column; min-width:0; background-color:#0d1013; background-image:radial-gradient(ellipse at 50% 0%,#19251f88 0%,transparent 55%),linear-gradient(#e7f2ff05 1px,transparent 1px),linear-gradient(90deg,#e7f2ff05 1px,transparent 1px); background-size:auto,36px 36px,36px 36px; }
+    .session-head { display:flex; align-items:center; justify-content:space-between; padding:17px 27px 14px; border-bottom:1px solid #252d35; background:#11161aab; }
+    .session-title { font-size:14px; font-weight:650; letter-spacing:-.02em; }
+    .session-sub { margin-top:2px; color:var(--muted); font-size:10px; }
+    .session-meta { display:flex; gap:7px; }
+    .tag { padding:5px 9px; border:1px solid #303943; border-radius:99px; color:#a8b4c0; background:#171d22; font-size:9px; letter-spacing:.035em; }
+    .feed { flex:1; overflow:auto; padding:24px clamp(18px,6vw,82px); scroll-behavior:smooth; }
+    .welcome { max-width:720px; margin:5.5vh auto 0; text-align:center; }
+    .welcome-kicker { display:inline-flex; align-items:center; gap:8px; color:#a8ba9d; font:9px var(--mono); letter-spacing:.15em; }
+    .welcome-mark { display:grid; width:52px; height:52px; margin:19px auto 0; place-items:center; border:1px solid #536a45; border-radius:16px; background:linear-gradient(145deg,#263622,#19231d); color:var(--lime); font-size:25px; box-shadow:0 10px 38px #99ce4720,inset 0 1px #ffffff12; }
+    .welcome h1 { margin:15px 0 9px; font-size:clamp(28px,3vw,39px); line-height:1.13; font-weight:590; letter-spacing:-.055em; }
+    .welcome h1 em { color:#c8f169; font-style:normal; }
+    .welcome p { margin:0 auto 26px; max-width:490px; color:#929eaa; font-size:12px; line-height:1.75; }
+    .suggestions { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:9px; text-align:left; }
+    .suggestion { min-height:95px; padding:13px; border:1px solid #2c343b; border-radius:9px; color:#d5dde5; background:linear-gradient(145deg,#1a2025,#14191e); font-size:11px; text-align:left; cursor:pointer; transition:transform .16s,border-color .16s,background .16s; }
+    .suggestion:hover { transform:translateY(-2px); border-color:#60744c; background:#20291f; }
+    .suggestion .suggestion-icon { display:block; margin-bottom:9px; color:var(--lime); font:15px var(--mono); }
+    .suggestion strong { display:block; margin-bottom:3px; font-size:11px; font-weight:630; }
+    .suggestion small { display:block; color:#84909a; font-size:9px; line-height:1.45; }
+    .welcome-foot { display:flex; justify-content:center; gap:15px; margin-top:18px; color:#75818a; font:9px var(--mono); }
+    .welcome-foot span:before { content:"✓"; margin-right:5px; color:#a7d881; }
+    .message { max-width:800px; margin:0 auto 20px; animation:appear .18s ease-out; }
+    @keyframes appear { from { opacity:0; transform:translateY(4px); } to { opacity:1; transform:none; } }
+    .message-head { display:flex; align-items:center; gap:8px; margin-bottom:6px; color:#aab6ab; font-size:10px; }
+    .avatar { display:grid; width:20px; height:20px; place-items:center; border-radius:6px; background:#293228; color:var(--lime); font-size:10px; }
+    .message.user .avatar { background:#273246; color:var(--blue); }
+    .message-body { padding-left:28px; white-space:pre-wrap; overflow-wrap:anywhere; color:#dce4dc; font-size:12px; line-height:1.8; }
+    .message.tool .message-body,.message.event .message-body { padding:9px 11px; border:1px solid #2b3540; border-radius:7px; background:#171d23; color:#adb8ae; font:10px/1.6 var(--mono); }
+    .message.error .message-body { color:var(--red); }
+    .approval { display:none; max-width:760px; margin:0 auto 15px; padding:13px; border:1px solid #78643e; border-radius:9px; background:#211e16; }
+    .approval.show { display:block; }
+    .approval-title { color:var(--amber); font-weight:650; }
+    .approval-preview { max-height:130px; overflow:auto; margin:9px 0; padding:9px; border-radius:6px; background:#171710; color:#c6c3af; white-space:pre-wrap; font:10px/1.5 var(--mono); }
+    .approval-actions { display:flex; gap:7px; }
+    .composer-wrap { padding:10px clamp(18px,6vw,82px) 23px; background:linear-gradient(transparent,#0d1013 22%); }
+    .composer { max-width:800px; margin:auto; padding:10px 11px 9px; border:1px solid #35404a; border-radius:12px; background:linear-gradient(145deg,#1a2025,#14191e); box-shadow:0 16px 48px #0005,0 1px #ffffff08 inset; transition:border-color .15s,box-shadow .15s; }
+    .composer:focus-within { border-color:#667b50; box-shadow:0 16px 48px #0005,0 0 0 3px #c8f16913; }
+    .prompt { width:100%; min-height:48px; resize:vertical; border:1px solid transparent; outline:0; background:transparent; color:var(--text); padding:5px 7px; font-size:12px; }
+    .prompt::placeholder { color:#68736b; }
+    .composer-bottom { display:flex; align-items:center; gap:7px; padding:5px 3px 1px; }
+    .composer-hint { flex:1; color:var(--quiet); font-size:9px; }
+    .icon-btn { width:28px; height:27px; padding:0; border:1px solid var(--line); border-radius:6px; background:#202521; color:#b6c0b7; }
+    .inspector { display:flex; flex-direction:column; gap:13px; padding:19px 14px; border-left:1px solid var(--line); background:#111519; overflow:auto; }
+    .panel { padding:13px; border:1px solid #2a323a; border-radius:9px; background:linear-gradient(145deg,#191f24,#151a1f); box-shadow:0 5px 18px #0002; }
+    .panel-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; }
+    .panel-title { color:#d3dbe3; font-size:11px; font-weight:650; }
+    .count { color:var(--quiet); font:10px var(--mono); }
+    .diff-empty { padding:12px 4px; color:var(--quiet); text-align:center; font-size:10px; }
+    .diff-file { margin:8px 0 5px; color:#abb9aa; font:10px var(--mono); }
+    .diff-code { max-height:350px; overflow:auto; margin:0; color:#b7c1b6; white-space:pre; font:9px/1.55 var(--mono); }
+    .diff-code .add { color:#a7d881; } .diff-code .del { color:#ee8d80; } .diff-code .hunk { color:#87a8e8; }
+    .agent-row { padding:8px 0; border-top:1px solid #252b27; }
+    .agent-row:first-of-type { border:0; }
+    .agent-top { display:flex; justify-content:space-between; color:#c5cec6; font-size:10px; }
+    .agent-status { color:var(--lime); font-size:9px; }
+    .agent-detail { margin-top:3px; color:var(--muted); font-size:9px; }
+    .statusbar { display:flex; align-items:center; gap:14px; padding:0 14px; border-top:1px solid var(--line); background:#111519; color:var(--quiet); font-size:9px; }
+    .statusbar .status-live { color:#afc29d; }
+    @media(max-width:1050px) { .layout { grid-template-columns:205px minmax(350px,1fr); } .inspector { display:none; } }
+    @media(max-width:1050px) { .welcome { margin-top:3vh; } }
+    @media(max-width:700px) { body { min-height:0; } .app { grid-template-rows:52px 1fr 25px; } .topbar { padding:0 12px; gap:10px; } .brand { min-width:0; } .brand small,.workspace-name,.live,#mode { display:none; } .layout { grid-template-columns:1fr; } .sidebar { display:none; } .session-head { padding:13px 15px; } .feed { padding:14px 15px; } .composer-wrap { padding:8px 12px 13px; } .session-meta { display:none; } .welcome { margin-top:2vh; } .welcome-mark { width:40px; height:40px; margin-top:12px; font-size:20px; } .welcome h1 { margin:10px 0 6px; font-size:26px; } .welcome p { margin-bottom:14px; font-size:11px; line-height:1.55; } .suggestions { grid-template-columns:1fr; gap:7px; } .suggestion { min-height:0; padding:9px 10px; } .suggestion .suggestion-icon { float:left; margin:0 10px 0 0; } .welcome-foot { gap:8px; margin-top:10px; font-size:8px; } }
+    :root { --void:#03070c; --bg:#050a10; --panel:#08121c; --raised:#0c1a27; --line:rgba(85,231,255,.16); --line-2:rgba(85,231,255,.32); --line-hot:rgba(85,231,255,.62); --cyan:#55e7ff; --cyan-soft:#a4f4ff; --cyan-dim:#28798b; --violet:#a988ff; --magenta:#ff63cf; --amber:#ffbd6b; --green:#63ffc4; --red:#ff6683; --text:#d9f6ff; --white:#f2fdff; --muted:#7e9db1; --dim:#466477; color-scheme:dark; }
+    body { font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace; background:var(--void); }
+    .hud-grid,.hud-vignette,.hud-scanlines { position:fixed; inset:0; pointer-events:none; }
+    .hud-grid { z-index:0; background-image:linear-gradient(rgba(80,200,255,.045) 1px,transparent 1px),linear-gradient(90deg,rgba(80,200,255,.045) 1px,transparent 1px); background-size:48px 48px; mask-image:radial-gradient(ellipse at center,#000 22%,transparent 80%); }
+    .hud-vignette { z-index:1; box-shadow:inset 0 0 170px 24px #0009; }
+    .hud-scanlines { z-index:4; opacity:.3; background:repeating-linear-gradient(to bottom,transparent 0 3px,rgba(120,230,255,.018) 3px 4px); }
+    .app { position:relative; z-index:3; grid-template-rows:58px minmax(0,1fr) 23px; gap:9px; padding:10px 13px 8px; }
+    .topbar { min-width:0; gap:15px; padding:7px 12px; border:1px solid var(--line); border-radius:3px; background:linear-gradient(100deg,#55e7ff0c,transparent 40%),linear-gradient(260deg,#a988ff0a,transparent 48%),rgba(5,13,22,.88); box-shadow:0 18px 54px #0006; backdrop-filter:blur(16px); }
+    .topbar:after { content:""; position:absolute; left:14px; right:14px; bottom:-1px; height:1px; background:linear-gradient(90deg,var(--cyan),transparent 36%,transparent 75%,var(--violet)); opacity:.45; }
+    .brand { min-width:190px; gap:10px; }
+    .brand-mark { width:35px; height:38px; border-radius:0; clip-path:polygon(50% 0,94% 24%,94% 76%,50% 100%,6% 76%,6% 24%); background:linear-gradient(145deg,var(--cyan),var(--violet)); color:#05101a; box-shadow:0 0 19px #55e7ff55; }
+    .brand-name { color:var(--white); font-size:16px; font-weight:700; letter-spacing:.22em; line-height:1; text-shadow:0 0 18px #55e7ff3d; }
+    .brand small { margin-top:4px; color:var(--dim); font-size:7px; letter-spacing:.22em; }
+    .workspace-name { color:var(--muted); font:9px var(--mono); letter-spacing:.11em; }
+    .live { padding-left:13px; border-left:1px solid var(--line); color:var(--muted); font:8px var(--mono); letter-spacing:.11em; text-transform:uppercase; }
+    .dot { background:var(--green); box-shadow:0 0 9px var(--green); }
+    .dot[data-state="reconnecting"] { background:var(--amber); box-shadow:0 0 9px var(--amber); }
+    .dot[data-state="offline"] { background:var(--red); box-shadow:0 0 9px var(--red); }
+    .top-actions { gap:6px; }
+    select,.btn { border-color:var(--line); border-radius:2px; background:rgba(4,16,27,.84); color:var(--text); font:8px var(--mono); letter-spacing:.08em; }
+    select { max-width:142px; padding:8px 9px; }
+    .btn { padding:8px 10px; text-transform:uppercase; }
+    .btn:hover { background:#55e7ff0d; border-color:var(--line-hot); transform:none; }
+    .btn.primary { color:#03131b; background:linear-gradient(135deg,#a4f4ff,#55e7ff); border-color:var(--cyan); box-shadow:0 0 15px #55e7ff24; }
+    .btn.primary:hover { color:#001019; background:#c2f7ff; }
+    .btn.stop { color:var(--red); }
+    .layout { grid-template-columns:minmax(220px,250px) minmax(390px,1fr) minmax(280px,320px); gap:9px; }
+    .panel { position:relative; border:1px solid var(--line); border-radius:3px; background:rgba(5,15,25,.86); box-shadow:0 18px 50px #0004; backdrop-filter:blur(14px); }
+    .panel:before,.panel:after { content:""; position:absolute; z-index:2; width:9px; height:9px; pointer-events:none; border-color:var(--line-hot); border-style:solid; opacity:.55; }
+    .panel:before { top:-1px; left:-1px; border-width:1px 0 0 1px; }
+    .panel:after { right:-1px; bottom:-1px; border-width:0 1px 1px 0; }
+    .sidebar { gap:18px; padding:13px 11px; border-right:0; background:rgba(5,15,25,.82); overflow-x:hidden; }
+    .eyebrow { color:var(--dim); font:8px var(--mono); letter-spacing:.19em; }
+    .project-card { border-color:var(--line); border-radius:2px; background:linear-gradient(105deg,#55e7ff0d,transparent 70%),rgba(8,19,30,.8); }
+    .project-card:before { border:1px solid var(--line-2); border-radius:1px; color:var(--cyan); background:#55e7ff0b; font-family:var(--mono); }
+    .project-label { color:var(--dim); font:8px var(--mono); letter-spacing:.14em; }
+    .project-title { color:var(--cyan-soft); letter-spacing:.04em; }
+    .project-path { color:var(--dim); }
+    .search { border-color:var(--line); border-radius:2px; background:var(--void); color:var(--text); font:9px var(--mono); }
+    .search:focus,.prompt:focus { border-color:var(--cyan); }
+    .list li { border-radius:1px; color:var(--muted); font:9px var(--mono); }
+    .list li:hover { background:#55e7ff0b; color:var(--cyan-soft); }
+    .file-icon { color:var(--cyan-dim); }
+    .voice-line { color:var(--muted); font:9px/1.7 var(--mono); }
+    .voice-line b { color:var(--green); }
+    .center { overflow:hidden; background:linear-gradient(180deg,#071421dd,#050b12f2); }
+    .session-head { position:relative; padding:14px 18px 11px; border-bottom:1px solid var(--line); background:linear-gradient(90deg,#55e7ff08,transparent 62%),rgba(4,13,22,.62); }
+    .session-title { color:var(--white); font:11px var(--mono); letter-spacing:.14em; text-transform:uppercase; }
+    .session-sub { color:var(--muted); font:8px var(--mono); letter-spacing:.08em; }
+    .tag { border-color:var(--line); border-radius:1px; background:#55e7ff07; color:var(--cyan-soft); font:7px var(--mono); letter-spacing:.12em; }
+    .feed { position:relative; z-index:2; padding:17px clamp(15px,4vw,47px); }
+    .welcome { max-width:680px; margin:3vh auto 0; }
+    .welcome-kicker { color:var(--cyan); font:8px var(--mono); letter-spacing:.24em; }
+    .core-metrics { display:grid; grid-template-columns:repeat(4,1fr); width:min(92%,460px); margin:0 auto 15px; border:1px solid var(--line); background:#04101bd9; }
+    .core-metrics div { padding:6px 4px 5px; border-right:1px solid #55e7ff12; text-align:center; }
+    .core-metrics div:last-child { border-right:0; }
+    .core-metrics b { display:block; color:var(--cyan); font:16px var(--mono); }
+    .core-metrics div:nth-child(2) b { color:var(--violet); }
+    .core-metrics div:nth-child(3) b { color:var(--green); }
+    .core-metrics div:nth-child(4) b { color:var(--amber); }
+    .core-metrics span { display:block; color:var(--dim); font:6px var(--mono); letter-spacing:.19em; }
+    .zero-core { position:relative; width:clamp(112px,14vw,162px); height:auto; aspect-ratio:1; margin:0 auto 13px; filter:drop-shadow(0 0 22px #55e7ff2b); }
+    .ring { position:absolute; border:1px solid var(--line-2); border-radius:50%; }
+    .ring.one { inset:0; border-top-color:var(--cyan); border-right-color:transparent; animation:spin 14s linear infinite; }
+    .ring.two { inset:13%; border-bottom-color:var(--violet); border-left-color:transparent; animation:spin 10s linear infinite reverse; }
+    .ring.three { inset:27%; border-top-color:var(--magenta); border-right-color:transparent; opacity:.68; animation:spin 17s linear infinite; }
+    .core-diamond { position:absolute; inset:43%; background:linear-gradient(135deg,var(--cyan),var(--violet)); clip-path:polygon(50% 0,100% 50%,50% 100%,0 50%); box-shadow:0 0 30px #55e7ff70; animation:core-breathe 3s ease-in-out infinite; }
+    .welcome h1 { margin:9px 0 7px; color:var(--white); font:400 clamp(25px,3vw,34px)/1.08 var(--mono); letter-spacing:.01em; text-shadow:0 0 28px #55e7ff25; }
+    .welcome h1 em { color:var(--cyan); }
+    .welcome p { max-width:52ch; color:var(--muted); font:10px/1.7 var(--mono); }
+    .suggestions { grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; margin-top:18px; }
+    .suggestion { min-height:73px; padding:10px; border:1px solid var(--line); border-radius:2px; background:linear-gradient(130deg,#55e7ff08,transparent 70%),rgba(3,13,23,.85); color:var(--text); font:8px var(--mono); }
+    .suggestion:hover { border-color:var(--line-hot); background:#55e7ff0d; color:var(--cyan-soft); transform:translateY(-1px); }
+    .suggestion .suggestion-icon { color:var(--cyan); font:13px var(--mono); }
+    .suggestion strong { color:var(--cyan-soft); font:8px var(--mono); letter-spacing:.06em; text-transform:uppercase; }
+    .suggestion small { color:var(--muted); font:7px/1.45 var(--mono); }
+    .welcome-foot { margin-top:13px; color:var(--dim); font:6px var(--mono); letter-spacing:.16em; }
+    .welcome-foot span:before { color:var(--green); }
+    .activity { display:grid; min-height:42px; margin:0 14px; padding:6px 10px; grid-template-columns:29px minmax(0,1fr) auto auto; gap:9px; border:1px solid var(--line); border-radius:2px; background:linear-gradient(90deg,#55e7ff08,transparent 60%),#030b13; }
+    .activity-orb { position:relative; display:block; width:26px; height:26px; }
+    .activity-orb .ring-a,.activity-orb .ring-b { position:absolute; inset:2px; border:1px solid var(--line-2); border-radius:50%; }
+    .activity-orb .ring-a { border-top-color:var(--cyan); border-right-color:transparent; }
+    .activity-orb .ring-b { inset:7px; border-bottom-color:var(--violet); border-left-color:transparent; }
+    .activity.busy .ring-a { animation:spin 1.8s linear infinite; }
+    .activity.busy .ring-b { animation:spin 1.2s linear infinite reverse; }
+    .activity-copy { min-width:0; }
+    .activity-kicker { display:flex; flex-wrap:wrap; gap:5px; color:var(--cyan); font:6px var(--mono); letter-spacing:.16em; }
+    #action-tool { color:var(--dim); }
+    .activity-text { margin-top:2px; color:var(--muted); font:8px var(--mono); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .activity-bars { display:none; align-items:flex-end; gap:2px; height:16px; }
+    .activity.busy .activity-bars { display:flex; }
+    .activity-bars span { width:2px; height:4px; background:var(--cyan); opacity:.6; animation:equalize .7s ease-in-out infinite alternate; }
+    .activity-bars span:nth-child(2) { animation-delay:-.1s; }
+    .activity-bars span:nth-child(3) { animation-delay:-.25s; }
+    .activity-bars span:nth-child(4) { animation-delay:-.4s; }
+    .activity-bars span:nth-child(5) { animation-delay:-.55s; }
+    .activity-time { min-width:48px; color:var(--cyan-soft); text-align:right; font:8px var(--mono); }
+    .activity-time small { display:block; color:var(--dim); font:6px var(--mono); letter-spacing:.14em; text-transform:uppercase; }
+    .activity[data-mode="approval"] { border-color:#ffbd6b66; }
+    .activity[data-mode="approval"] .activity-kicker { color:var(--amber); }
+    .activity[data-mode="error"] { border-color:#ff668366; }
+    .activity[data-mode="error"] .activity-kicker { color:var(--red); }
+    .center.busy .zero-core,.center.busy .core-diamond { animation-duration:1.6s; }
+    .message { display:grid; grid-template-columns:48px minmax(0,1fr); gap:10px; max-width:800px; margin:0 auto 12px; }
+    .message-head { flex-direction:column; align-items:flex-end; justify-content:flex-start; gap:4px; margin:0; padding:3px 8px 0 0; border-right:1px solid var(--line); color:var(--dim); font:6px var(--mono); letter-spacing:.12em; }
+    .avatar { width:17px; height:17px; border:1px solid var(--line); border-radius:1px; background:#55e7ff0b; color:var(--cyan); }
+    .message.user .avatar { border-color:#ff63cf55; background:#ff63cf0d; color:var(--magenta); }
+    .message-body { min-width:0; padding:3px 0 0; color:var(--text); font:10px/1.75 var(--mono); }
+    .message.user .message-body { padding:8px 10px; border:1px solid #ff63cf38; border-left:2px solid var(--magenta); background:linear-gradient(90deg,#ff63cf0c,transparent 80%); }
+    .message.tool .message-body,.message.event .message-body { padding:8px 10px; border:1px solid var(--line); border-left:2px solid var(--violet); border-radius:2px; background:linear-gradient(130deg,#a988ff0b,transparent 55%),#030b13; color:var(--muted); font:8px/1.6 var(--mono); }
+    .message.error .message-body { border-left:2px solid var(--red); color:var(--red); }
+    .message.streaming .message-body:after { content:""; display:inline-block; width:6px; height:1em; margin-left:3px; vertical-align:-.15em; background:var(--cyan); box-shadow:0 0 7px var(--cyan); animation:blink 1s steps(1) infinite; }
+    .composer-wrap { padding:8px 20px 14px; }
+    .composer { max-width:800px; padding:8px 10px 7px; border:1px solid var(--line-2); border-radius:2px; background:rgba(3,10,17,.94); box-shadow:0 0 24px #55e7ff0b inset; }
+    .composer:focus-within { border-color:var(--cyan); box-shadow:0 0 0 1px #55e7ff22,0 0 26px #55e7ff10; }
+    .prompt { min-height:41px; font:10px/1.6 var(--mono); caret-color:var(--cyan); }
+    .prompt::placeholder { color:var(--dim); }
+    .composer-hint { color:var(--dim); font:6px var(--mono); letter-spacing:.12em; text-transform:uppercase; }
+    .icon-btn { border-color:var(--line); border-radius:2px; background:#55e7ff08; color:var(--cyan); }
+    .inspector { gap:10px; padding:12px; border-left:0; background:rgba(5,15,25,.84); overflow-x:hidden; }
+    .panel .panel-head { padding-bottom:7px; border-bottom:1px solid var(--line); }
+    .panel-title { color:var(--cyan-soft); font:8px var(--mono); letter-spacing:.18em; text-transform:uppercase; }
+    .count { color:var(--dim); font:7px var(--mono); letter-spacing:.12em; }
+    .panel .diff-empty { padding:13px 4px; color:var(--dim); font:7px/1.7 var(--mono); letter-spacing:.08em; }
+    .diff-file { color:var(--cyan-soft); font:8px var(--mono); letter-spacing:.05em; }
+    .diff-code { max-width:100%; max-height:270px; overflow:auto; color:var(--text); font:7px/1.55 var(--mono); }
+    .agent-row { border-color:var(--line); }
+    .agent-top { color:var(--cyan-soft); font:7px var(--mono); text-transform:uppercase; letter-spacing:.08em; }
+    .agent-status { color:var(--green); }
+    .agent-detail { color:var(--muted); font:7px/1.5 var(--mono); }
+    .approval { margin:8px 16px 0; border:1px solid #ffbd6b66; border-left:2px solid var(--amber); border-radius:2px; background:linear-gradient(90deg,#ffbd6b10,transparent 70%),#060d14; box-shadow:0 0 20px #ffbd6b0b inset; }
+    .approval-title { color:var(--amber); font:8px var(--mono); letter-spacing:.17em; text-transform:uppercase; }
+    .approval-preview { border:1px solid var(--line); border-radius:1px; background:var(--void); color:var(--muted); font:8px/1.55 var(--mono); }
+    .statusbar { border:1px solid var(--line); border-radius:2px; background:rgba(5,13,22,.82); color:var(--dim); font:6px var(--mono); letter-spacing:.12em; }
+    .statusbar .status-live { color:var(--green); }
+    @keyframes spin { to { transform:rotate(360deg); } }
+    @keyframes core-breathe { 0%,100% { transform:scale(.88); opacity:.78; } 50% { transform:scale(1.1); opacity:1; } }
+    @keyframes blink { 50% { opacity:0; } }
+    @keyframes equalize { from { transform:scaleY(.25); } to { transform:scaleY(1); } }
+    @media(max-width:1050px) { .layout { grid-template-columns:210px minmax(350px,1fr); } .inspector { display:none; } }
+    @media(max-width:700px) { .app { grid-template-rows:50px minmax(0,1fr) 22px; gap:6px; padding:6px; } .topbar { min-height:0; padding:5px 8px; gap:7px; } .brand { min-width:0; } .brand small,.workspace-name,.live,#mode { display:none; } .brand-mark { width:29px; height:32px; } .brand-name { font-size:12px; } .top-actions { gap:4px; } .top-actions select { max-width:105px; padding:7px 5px; font-size:7px; } .top-actions .btn { padding:7px 6px; font-size:7px; } .layout { grid-template-columns:1fr; gap:0; } .sidebar,.inspector { display:none; } .center { min-height:0; } .session-head { padding:9px 11px; } .feed { padding:10px 11px; } .activity { margin:0 7px; grid-template-columns:23px minmax(0,1fr) auto; gap:6px; min-height:37px; } .activity-orb { width:21px; height:21px; } .activity-time { min-width:39px; } .activity-bars { display:none!important; } .welcome { margin-top:1vh; } .core-metrics { width:100%; margin-bottom:8px; } .core-metrics b { font-size:12px; } .zero-core { width:86px; margin-bottom:7px; } .welcome h1 { margin:6px 0; font-size:21px; } .welcome p { margin-bottom:9px; font-size:8px; line-height:1.45; } .suggestions { grid-template-columns:1fr; gap:4px; margin-top:8px; } .suggestion { min-height:0; padding:6px 8px; } .suggestion .suggestion-icon { display:inline-block; float:left; margin:0 7px 0 0; } .suggestion small { display:inline; margin-left:6px; } .welcome-foot { gap:6px; margin-top:7px; font-size:5px; } .composer-wrap { padding:5px 8px 8px; } .composer { padding:6px 7px; } .prompt { min-height:34px; } .composer-hint { font-size:5px; } .statusbar { padding:0 6px; gap:7px; } .statusbar>span:last-child { display:none; } .message { grid-template-columns:33px minmax(0,1fr); gap:6px; } .message-head { padding-right:5px; } .message-head span:last-child { font-size:5px; } }
+    @media(prefers-reduced-motion:reduce) { *,*::before,*::after { animation-duration:.001ms!important; animation-iteration-count:1!important; transition-duration:.001ms!important; scroll-behavior:auto!important; } .hud-scanlines { display:none; } }
   </style>
 </head>
 <body>
-  <header>
-    <strong>synthcode</strong>
-    <select id="provider">
-      <option value="ollama">ollama</option>
-      <option value="llamacpp">llamacpp</option>
-      <option value="vllm">vllm</option>
-      <option value="openai">openai</option>
-      <option value="anthropic">anthropic</option>
-    </select>
-    <select id="mode">
-      <option value="ask">ask</option>
-      <option value="read-only">read-only</option>
-      <option value="auto-edit">auto-edit</option>
-      <option value="trusted">trusted</option>
-    </select>
-    <span class="pill" id="provider-pill">loading...</span>
-    <span class="pill" id="voice-pill">voice: Zoey</span>
-    <button class="secondary" id="undo-btn">Undo</button>
-    <button class="danger" id="stop-btn">Stop</button>
-    <button class="secondary" id="audio-btn">Enable Audio</button>
-  </header>
-  <main>
-    <section>
-      <h3>Workspace Files</h3>
-      <ul class="list" id="files"></ul>
-      <h3>Phonon Voices</h3>
-      <ul class="list" id="voices"></ul>
-    </section>
-    <section>
-      <h3>Task Timeline</h3>
-      <div id="approval">
-        <strong id="approval-reason">Approval required</strong>
-        <pre id="approval-preview" style="margin:0;white-space:pre-wrap;font-size:12px;"></pre>
-        <div style="display:flex;gap:8px;">
-          <button id="approve-once">Allow Once</button>
-          <button class="danger" id="approve-deny">Deny</button>
+  <div class="hud-grid" aria-hidden="true"></div>
+  <div class="hud-vignette" aria-hidden="true"></div>
+  <div class="hud-scanlines" aria-hidden="true"></div>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark">✳</span><span>SYNTHCODE<small>AGENT WORKBENCH</small></span></div>
+      <div class="workspace-name" id="workspace-name">WORKSPACE / loading</div>
+      <div class="top-spacer"></div>
+      <div class="live"><span class="dot"></span><span id="connection">Connected</span></div>
+      <div class="top-actions">
+        <select id="provider" aria-label="Provider"><option value="ollama">Ollama</option><option value="llamacpp">llama.cpp</option><option value="vllm">vLLM</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option></select>
+        <select id="mode" aria-label="Permission mode"><option value="ask">Ask before edits</option><option value="read-only">Read only</option><option value="auto-edit">Auto edit</option><option value="trusted">Trusted</option></select>
+        <button class="btn" id="undo-btn" title="Undo last edit">↶ Undo</button>
+        <button class="btn stop" id="stop-btn">■ Stop</button>
+      </div>
+    </header>
+    <main class="layout">
+      <aside class="sidebar panel">
+        <div>
+          <div class="eyebrow">Active workspace</div>
+          <div class="project-card"><div class="project-label">PROJECT</div><div class="project-title" id="project-title">Synthcode</div><div class="project-path" id="project-path">.</div></div>
         </div>
-      </div>
-      <div id="timeline">Ready.</div>
-      <div id="composer">
-        <input id="prompt" placeholder="Ask synthcode to edit code..." />
-        <button id="send">Send</button>
-      </div>
-    </section>
-    <section>
-      <h3>Diffs & Subagents</h3>
-      <pre id="diffs">No changes yet.</pre>
-      <h3>Subagents</h3>
-      <ul class="list" id="subagents"></ul>
-    </section>
-  </main>
+        <div>
+          <div class="eyebrow">Workspace files</div>
+          <input class="search" id="file-search" placeholder="⌕  Find a file..." />
+          <ul class="list" id="files"></ul>
+        </div>
+        <div>
+          <div class="eyebrow">Voice output</div>
+          <div class="voice-line">Selected voice &nbsp;<b id="voice-pill">Zoey</b></div>
+          <div style="display:flex;gap:6px;margin-top:8px"><button class="btn" id="audio-btn">Enable audio</button><button class="btn" id="mute-btn">Mute</button></div>
+          <ul class="list" id="voices" style="margin-top:7px;max-height:105px;overflow:auto"></ul>
+        </div>
+      </aside>
+      <section class="center panel" id="center">
+        <div class="session-head">
+          <div><div class="session-title">Live workbench</div><div class="session-sub" id="session-sub">Starting your workspace…</div></div>
+          <div class="session-meta"><span class="tag" id="mode-pill">ASK MODE</span><span class="tag" id="model-pill">LOCAL-FIRST</span></div>
+        </div>
+        <div class="activity" id="activity" data-mode="idle" aria-live="polite">
+          <div class="activity-orb" aria-hidden="true"><span class="ring-a"></span><span class="ring-b"></span></div>
+          <div class="activity-copy">
+            <div class="activity-kicker"><span id="action-label">SESSION READY</span><span> / </span><span id="action-tool">awaiting a directive</span></div>
+            <div class="activity-text" id="action-text">The workspace is local. Review edits before they land.</div>
+          </div>
+          <div class="activity-bars" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
+          <div class="activity-time"><span id="action-timer">00:00</span><small>elapsed</small></div>
+        </div>
+        <div id="approval" class="approval"><div class="approval-title" id="approval-reason">Approval required</div><pre id="approval-preview" class="approval-preview"></pre><div class="approval-actions"><button class="btn primary" id="approve-once">Allow once</button><button class="btn" id="approve-session">Allow session</button><button class="btn stop" id="approve-deny">Deny</button></div></div>
+        <div class="feed" id="timeline">
+          <div class="welcome" id="welcome">
+            <div class="welcome-kicker">SYNTHCODE &nbsp; / &nbsp; LOCAL CODE INTELLIGENCE</div>
+            <div class="core-metrics">
+              <div><b id="metric-files">--</b><span>FILES</span></div>
+              <div><b id="metric-voices">--</b><span>VOICES</span></div>
+              <div><b id="metric-changes">00</b><span>CHANGES</span></div>
+              <div><b id="metric-agents">00</b><span>AGENTS</span></div>
+            </div>
+            <div class="zero-core" aria-hidden="true">
+              <span class="ring one"></span><span class="ring two"></span><span class="ring three"></span>
+              <span class="core-diamond"></span>
+            </div>
+            <h1>What should we<br><em>make real?</em></h1>
+            <p>A focused coding partner for exploring, editing, and reviewing your workspace. Describe the outcome; Synthcode will show its work as it goes.</p>
+            <div class="suggestions">
+              <button class="suggestion" data-prompt="Explore this repository and give me a concise map of its architecture, key modules, and how to run its tests."><span class="suggestion-icon">⌕</span><strong>Map the codebase</strong><small>Find the entry points and how the pieces connect.</small></button>
+              <button class="suggestion" data-prompt="Inspect this workspace for a likely bug. Trace the relevant code and explain the smallest safe fix before changing anything."><span class="suggestion-icon">⌁</span><strong>Trace a defect</strong><small>Follow behavior to its root cause.</small></button>
+              <button class="suggestion" data-prompt="Review the current workspace changes for correctness and edge cases. Report findings with file and line references."><span class="suggestion-icon">◫</span><strong>Review a patch</strong><small>Surface risks and overlooked edge cases.</small></button>
+            </div>
+            <div class="welcome-foot"><span>LOCAL WORKSPACE</span><span>REVIEWABLE EDITS</span><span>PERMISSION GATES</span></div>
+          </div>
+        </div>
+        <div class="composer-wrap"><div class="composer"><textarea class="prompt" id="prompt" rows="2" placeholder="Message Synthcode…"></textarea><div class="composer-bottom"><button class="icon-btn" id="voice-toggle" title="Enable voice output">♫</button><span class="composer-hint">Enter to send · Shift + Enter for a new line</span><button class="btn primary" id="send">Run task&nbsp; ↗</button></div></div></div>
+      </section>
+      <aside class="inspector panel">
+        <div class="panel"><div class="panel-head"><span class="panel-title">Changes</span><span class="count" id="diff-count">0 FILES</span></div><div id="diff-files"><div class="diff-empty">Changes will appear here<br>as the agent works.</div></div></div>
+        <div class="panel"><div class="panel-head"><span class="panel-title">Subagents</span><span class="count" id="agent-count">0 ACTIVE</span></div><div id="subagents"><div class="diff-empty">No delegated work yet.</div></div></div>
+        <div class="panel"><div class="panel-head"><span class="panel-title">Safety</span><span class="count">ENABLED</span></div><div class="voice-line">Workspace-scoped tools<br>Edits are reversible<br>Approvals required in Ask mode</div></div>
+      </aside>
+    </main>
+    <footer class="statusbar"><span class="status-live"><span class="dot" style="display:inline-block;width:5px;height:5px;margin-right:5px"></span><span id="status">Ready</span></span><span id="voice-status">Voice idle</span><span style="margin-left:auto">SYNTHCODE · LOCAL-FIRST AGENT</span></footer>
+  </div>
   <script type="module">
     const TOKEN = "__SYNTHCODE_TOKEN__";
-    const sendCmd = (payload) => fetch('/api/command', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Synthcode-Token': TOKEN },
-      body: JSON.stringify(payload)
-    });
-
-    const health = await fetch('/api/health').then(r => r.json());
-    document.getElementById('provider').value = health.provider;
-    document.getElementById('provider-pill').textContent = `${health.provider}: ${health.model}`;
-    document.getElementById('voice-pill').textContent = `voice: ${health.default_voice}`;
-
-    document.getElementById('provider').onchange = (e) => sendCmd({ type: 'set_provider', provider_id: e.target.value, model: null });
-    document.getElementById('mode').onchange = (e) => sendCmd({ type: 'set_mode', mode: e.target.value });
-    document.getElementById('undo-btn').onclick = () => sendCmd({ type: 'undo', scope: 'last-edit' });
-    document.getElementById('stop-btn').onclick = () => { sendCmd({ type: 'cancel_turn' }); sendCmd({ type: 'stop_speech' }); };
-
-    const files = await fetch('/api/files').then(r => r.json());
-    const ful = document.getElementById('files');
-    for (const f of files) {
-      const li = document.createElement('li');
-      li.textContent = f;
-      li.onclick = () => { document.getElementById('prompt').value += ` @${f}`; };
-      ful.appendChild(li);
-    }
-
-    const voices = await fetch('/api/voices').then(r => r.json());
-    const vul = document.getElementById('voices');
-    for (const v of voices) {
-      const li = document.createElement('li');
-      li.textContent = `${v.id} (${v.group})`;
-      li.onclick = () => sendCmd({ type: 'select_voice', voice_id: v.id });
-      vul.appendChild(li);
-    }
-
+    const $ = (id) => document.getElementById(id);
+    const sendCmd = async (payload) => {
+      const response = await fetch('/api/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Synthcode-Token': TOKEN },
+        body: JSON.stringify(payload)
+      });
+      if (!response.ok) throw new Error(`Command failed (${response.status}): ${await response.text()}`);
+      return response.json();
+    };
+    const timeline = $('timeline');
+    const scrollFeed = () => { timeline.scrollTop = timeline.scrollHeight; };
+    let welcome = $('welcome');
+    let lastAssistant = null;
     let pendingCallId = null;
-    const approvalBox = document.getElementById('approval');
-    document.getElementById('approve-once').onclick = () => {
-      if (!pendingCallId) return;
-      sendCmd({ type: 'approve_tool_call', call_id: pendingCallId, decision: { kind: 'allow_once' } });
-      pendingCallId = null; approvalBox.style.display = 'none';
+    let diffMap = new Map();
+    let agentMap = new Map();
+    let audioCtx = null;
+    let muted = false;
+    let turnStartedAt = 0;
+    let activityClock = null;
+    const formatElapsed = (milliseconds) => {
+      const seconds = Math.floor(milliseconds / 1000);
+      return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
     };
-    document.getElementById('approve-deny').onclick = () => {
-      if (!pendingCallId) return;
-      sendCmd({ type: 'approve_tool_call', call_id: pendingCallId, decision: { kind: 'deny', reason: 'denied in webui' } });
-      pendingCallId = null; approvalBox.style.display = 'none';
+    const setActivity = (mode, label, detail, text) => {
+      $('activity').dataset.mode = mode;
+      $('activity').classList.toggle('busy', mode === 'busy');
+      $('center').classList.toggle('busy', mode === 'busy');
+      $('action-label').textContent = label;
+      $('action-tool').textContent = detail;
+      $('action-text').textContent = text;
     };
-
-    const timeline = document.getElementById('timeline');
-    const diffs = document.getElementById('diffs');
-    const subagents = document.getElementById('subagents');
+    const beginActivityClock = () => {
+      clearInterval(activityClock);
+      turnStartedAt = Date.now();
+      $('action-timer').textContent = '00:00';
+      activityClock = setInterval(() => {
+        $('action-timer').textContent = formatElapsed(Date.now() - turnStartedAt);
+      }, 1000);
+    };
+    const endActivityClock = (durationMs) => {
+      clearInterval(activityClock);
+      activityClock = null;
+      $('action-timer').textContent = formatElapsed(durationMs ?? (Date.now() - turnStartedAt));
+      turnStartedAt = 0;
+    };
+    const addMessage = (kind, text, label) => {
+      welcome?.remove(); welcome = null;
+      const row = document.createElement('article'); row.className = `message ${kind}`;
+      const head = document.createElement('div'); head.className = 'message-head';
+      const avatar = document.createElement('span'); avatar.className = 'avatar'; avatar.textContent = kind === 'user' ? 'Y' : kind === 'assistant' ? '✳' : kind === 'error' ? '!' : '↳';
+      const who = document.createElement('span'); who.textContent = label || (kind === 'user' ? 'You' : kind === 'assistant' ? 'Synthcode' : 'Activity');
+      head.append(avatar, who);
+      const body = document.createElement('div'); body.className = 'message-body'; body.textContent = text;
+      row.append(head, body); timeline.appendChild(row); scrollFeed(); return body;
+    };
+    const updateDiffs = () => {
+      $('diff-count').textContent = `${diffMap.size} FILE${diffMap.size === 1 ? '' : 'S'}`;
+      $('metric-changes').textContent = String(diffMap.size).padStart(2, '0');
+      const holder = $('diff-files'); holder.replaceChildren();
+      if (!diffMap.size) {
+        const empty = document.createElement('div'); empty.className = 'diff-empty'; empty.innerHTML = 'Changes will appear here<br>as the agent works.'; holder.append(empty); return;
+      }
+      for (const [path, patch] of diffMap) {
+        const name = document.createElement('div'); name.className = 'diff-file'; name.textContent = '▸ ' + path; holder.append(name);
+        const code = document.createElement('pre'); code.className = 'diff-code';
+        for (const line of patch.split('\n')) {
+          const span = document.createElement('span'); span.textContent = line + '\n';
+          if (line.startsWith('+') && !line.startsWith('+++')) span.className = 'add';
+          else if (line.startsWith('-') && !line.startsWith('---')) span.className = 'del';
+          else if (line.startsWith('@@')) span.className = 'hunk';
+          code.append(span);
+        }
+        holder.append(code);
+      }
+    };
+    const updateAgents = () => {
+      $('agent-count').textContent = `${agentMap.size} ACTIVE`;
+      $('metric-agents').textContent = String(agentMap.size).padStart(2, '0');
+      const holder = $('subagents'); holder.replaceChildren();
+      if (!agentMap.size) { const empty = document.createElement('div'); empty.className = 'diff-empty'; empty.textContent = 'No delegated work yet.'; holder.append(empty); return; }
+      for (const agent of agentMap.values()) {
+        const row = document.createElement('div'); row.className = 'agent-row';
+        const top = document.createElement('div'); top.className = 'agent-top';
+        const role = document.createElement('span'); role.textContent = agent.role;
+        const status = document.createElement('span'); status.className = 'agent-status'; status.textContent = agent.status;
+        const detail = document.createElement('div'); detail.className = 'agent-detail'; detail.textContent = agent.summary;
+        top.append(role, status); row.append(top, detail); holder.append(row);
+      }
+    };
+    const health = await fetch('/api/health').then(r => { if (!r.ok) throw new Error('Unable to connect to the local harness'); return r.json(); });
+    $('provider').value = health.provider;
+    $('session-sub').textContent = `${health.provider} · ${health.model}`;
+    $('model-pill').textContent = health.model || 'MODEL READY';
+    $('voice-pill').textContent = health.default_voice;
+    $('workspace-name').textContent = `WORKSPACE / ${location.hostname === '127.0.0.1' ? 'LOCAL SESSION' : location.hostname}`;
+    $('project-path').textContent = 'LOCAL WORKSPACE';
+    $('mode-pill').textContent = $('mode').selectedOptions[0].text.toUpperCase();
+    $('provider').onchange = (e) => sendCmd({ type: 'set_provider', provider_id: e.target.value, model: null }).catch(showError);
+    $('mode').onchange = (e) => {
+      $('mode-pill').textContent = e.target.selectedOptions[0].text.toUpperCase();
+      sendCmd({ type: 'set_mode', mode: e.target.value }).catch(showError);
+    };
+    $('undo-btn').onclick = () => sendCmd({ type: 'undo', scope: 'last-edit' }).catch(showError);
+    $('stop-btn').onclick = () => Promise.all([sendCmd({ type: 'cancel_turn' }), sendCmd({ type: 'stop_speech' })]).catch(showError);
+    const showError = (error) => addMessage('error', error.message || String(error), 'Connection');
+    const files = await fetch('/api/files').then(r => r.json());
+    $('metric-files').textContent = files.length > 999 ? '999+' : String(files.length);
+    $('project-path').textContent = `LOCAL · ${files.length} FILES`;
+    const renderFiles = (query = '') => {
+      const list = $('files'); list.replaceChildren();
+      for (const file of files.filter(f => f.toLowerCase().includes(query.toLowerCase())).slice(0, 100)) {
+        const li = document.createElement('li'); const icon = document.createElement('span'); icon.className = 'file-icon'; icon.textContent = file.includes('.') ? '◇' : '▸';
+        const label = document.createElement('span'); label.className = 'file-name'; label.textContent = file; li.append(icon, label);
+        li.onclick = () => { $('prompt').value += ` @${file}`; $('prompt').focus(); }; list.append(li);
+      }
+    };
+    renderFiles();
+    $('file-search').oninput = (e) => renderFiles(e.target.value);
+    const voices = await fetch('/api/voices').then(r => r.json());
+    $('metric-voices').textContent = voices.length > 99 ? '99+' : String(voices.length);
+    for (const voice of voices) {
+      const li = document.createElement('li'); li.textContent = `${voice.id} · ${voice.group}`;
+      li.onclick = () => sendCmd({ type: 'select_voice', voice_id: voice.id }).then(() => { $('voice-pill').textContent = voice.id; }).catch(showError);
+      $('voices').append(li);
+    }
+    $('project-title').textContent = location.pathname === '/' ? 'Workspace' : decodeURIComponent(location.pathname.slice(1));
+    const approvalBox = $('approval');
+    const decide = (decision) => {
+      if (!pendingCallId) return;
+      sendCmd({ type: 'approve_tool_call', call_id: pendingCallId, decision }).then(() => { pendingCallId = null; approvalBox.classList.remove('show'); }).catch(showError);
+    };
+    $('approve-once').onclick = () => decide({ kind: 'allow_once' });
+    $('approve-session').onclick = () => decide({ kind: 'allow_session' });
+    $('approve-deny').onclick = () => decide({ kind: 'deny', reason: 'Denied in WebUI' });
     const es = new EventSource('/api/events');
+    const connectionDots = document.querySelectorAll('.dot');
+    const setConnection = (state, label) => {
+      $('connection').textContent = label;
+      connectionDots.forEach(dot => { dot.dataset.state = state; });
+    };
+    es.onopen = () => setConnection('online', 'Connected');
+    es.onerror = () => setConnection('reconnecting', 'Reconnecting');
     es.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'token_delta') {
-          timeline.textContent += msg.text;
+          if (!lastAssistant) lastAssistant = addMessage('assistant', '', 'Synthcode');
+          lastAssistant.parentElement.classList.add('streaming');
+          lastAssistant.textContent += msg.text; scrollFeed();
+        } else if (msg.type === 'turn_started') {
+          lastAssistant = null; $('status').textContent = 'Working…';
+          $('session-sub').textContent = `Turn ${msg.turn_id} · In progress`;
+          beginActivityClock();
+          setActivity('busy', 'RUNNING', 'agent turn', 'Following the task through the workspace.');
         } else if (msg.type === 'diff_updated') {
-          diffs.textContent = msg.unified_diff;
+          diffMap.set(msg.path, msg.unified_diff); updateDiffs(); $('status').textContent = 'Changes ready for review';
+          if (turnStartedAt) setActivity('busy', 'EDITING', msg.path, 'A workspace change is ready to inspect.');
         } else if (msg.type === 'tool_requested') {
-          timeline.textContent += `\n[tool] ${msg.tool}: ${msg.summary}\n`;
+          addMessage('tool', `${msg.tool}  ·  ${msg.summary}`, 'Tool call');
+          if (turnStartedAt) setActivity('busy', 'TOOL ACTIVE', msg.tool, msg.summary);
         } else if (msg.type === 'tool_completed') {
-          timeline.textContent += `[${msg.ok ? 'ok' : 'err'}] ${msg.output_summary}\n`;
+          addMessage('event', `${msg.ok ? '✓' : '×'}  ${msg.output_summary}`, 'Tool result');
+          if (turnStartedAt) setActivity('busy', 'TOOL RESULT', msg.ok ? 'complete' : 'failed', msg.output_summary);
         } else if (msg.type === 'approval_required') {
           pendingCallId = msg.call_id;
-          document.getElementById('approval-reason').textContent = msg.reason;
-          document.getElementById('approval-preview').textContent = msg.preview;
-          approvalBox.style.display = 'flex';
+          $('approval-reason').textContent = `Approval required · ${msg.reason}`;
+          $('approval-preview').textContent = msg.preview;
+          approvalBox.classList.add('show');
+          $('status').textContent = 'Waiting for approval';
+          setActivity('approval', 'APPROVAL REQUIRED', 'permission gate', msg.reason);
         } else if (msg.type === 'subagent_event') {
-          const li = document.createElement('li');
-          li.textContent = `${msg.subagent_id} (${msg.role}): ${msg.status} - ${msg.summary}`;
-          subagents.appendChild(li);
-        } else if (msg.type === 'voice_state' && msg.voice_id) {
-          document.getElementById('voice-pill').textContent = `voice: ${msg.voice_id} (${msg.status})`;
+          agentMap.set(msg.subagent_id, msg); updateAgents();
+        } else if (msg.type === 'voice_state') {
+          if (msg.voice_id) $('voice-pill').textContent = msg.voice_id;
+          $('voice-status').textContent = `Voice ${msg.status}`;
+        } else if (msg.type === 'stt_state') {
+          $('voice-status').textContent = `Microphone ${msg.status}`;
+          if (msg.final_text) $('prompt').value += ($('prompt').value ? ' ' : '') + msg.final_text;
+        } else if (msg.type === 'turn_finished') {
+          $('status').textContent = `${msg.stats.tool_calls} tool calls · ${msg.stats.duration_ms} ms`;
+          $('session-sub').textContent = msg.summary || 'Session ready';
+          if (lastAssistant) lastAssistant.parentElement.classList.remove('streaming');
+          endActivityClock(msg.stats.duration_ms);
+          setActivity('idle', 'SESSION READY', 'turn complete', msg.summary || 'Review the response and any workspace changes.');
+          lastAssistant = null;
         } else if (msg.type === 'error') {
-          timeline.textContent += `\n[error] ${msg.message}\n`;
+          addMessage('error', msg.message, 'Harness error'); $('status').textContent = 'An error occurred';
+          clearInterval(activityClock); activityClock = null;
+          setActivity('error', 'RUN ERROR', 'harness event', msg.message);
         }
-      } catch (_) {}
+      } catch (error) { showError(error); }
     };
-
-    let audioCtx = null;
-    document.getElementById('audio-btn').onclick = async () => {
-      audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
-      document.getElementById('audio-btn').textContent = 'Audio On';
-      setInterval(async () => {
-        if (!audioCtx) return;
-        const buf = await fetch('/api/audio/stream').then(r => r.arrayBuffer());
-        if (buf.byteLength < 2) return;
-        const pcm = new Int16Array(buf);
-        const ab = audioCtx.createBuffer(1, pcm.length, 24000);
-        const ch = ab.getChannelData(0);
-        for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768.0;
-        const src = audioCtx.createBufferSource();
-        src.buffer = ab;
-        src.connect(audioCtx.destination);
-        src.start();
-      }, 200);
+    let audioPolling = false;
+    $('audio-btn').onclick = async () => {
+      try {
+        audioCtx ||= new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+        await audioCtx.resume();
+        $('audio-btn').textContent = 'Audio enabled';
+        if (audioPolling) return; audioPolling = true;
+        while (audioPolling) {
+          const buf = await fetch('/api/audio/stream').then(r => r.arrayBuffer());
+          if (buf.byteLength >= 2 && !muted) {
+            const pcm = new Int16Array(buf); const audio = audioCtx.createBuffer(1, pcm.length, 24000);
+            const samples = audio.getChannelData(0);
+            for (let i = 0; i < pcm.length; i++) samples[i] = pcm[i] / 32768;
+            const source = audioCtx.createBufferSource(); source.buffer = audio; source.connect(audioCtx.destination); source.start();
+          }
+          await new Promise(resolve => setTimeout(resolve, 120));
+        }
+      } catch (error) { showError(error); }
     };
-
+    $('mute-btn').onclick = () => { muted = !muted; $('mute-btn').textContent = muted ? 'Unmute' : 'Mute'; };
+    $('voice-toggle').onclick = () => { muted = !muted; $('mute-btn').textContent = muted ? 'Unmute' : 'Mute'; };
     const submit = async () => {
-      const input = document.getElementById('prompt');
-      if (!input.value.trim()) return;
-      timeline.textContent += `\n> ${input.value}\n`;
-      await sendCmd({ type: 'submit_prompt', text: input.value, attachments: [], mode: null });
-      input.value = '';
+      const input = $('prompt'); const text = input.value.trim();
+      if (!text) return;
+      addMessage('user', text, 'You'); input.value = ''; lastAssistant = null;
+      $('status').textContent = 'Sending task…';
+      try { await sendCmd({ type: 'submit_prompt', text, attachments: [], mode: null }); }
+      catch (error) { showError(error); $('status').textContent = 'Unable to send'; }
     };
-    document.getElementById('send').onclick = submit;
-    document.getElementById('prompt').onkeydown = (e) => { if (e.key === 'Enter') submit(); };
+    $('send').onclick = submit;
+    $('prompt').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); } };
+    document.querySelectorAll('.suggestion').forEach(button => button.onclick = () => { $('prompt').value = button.dataset.prompt; $('prompt').focus(); });
   </script>
 </body>
 </html>
-"#;
+"##;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HealthPayload {
@@ -273,7 +647,11 @@ impl EventHub {
 
     pub fn get_diff(&self, path: &str) -> Option<String> {
         let (lock, _) = &*self.inner;
-        lock.lock().expect("event hub poisoned").diffs.get(path).cloned()
+        lock.lock()
+            .expect("event hub poisoned")
+            .diffs
+            .get(path)
+            .cloned()
     }
 
     /// Reads all events with sequence >= `cursor` without destroying them for other clients.
@@ -341,7 +719,9 @@ struct SseStreamReader {
 impl Read for SseStreamReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.offset >= self.pending.len() {
-            let chunk = self.hub.wait_sse_from(&mut self.cursor, Duration::from_secs(15));
+            let chunk = self
+                .hub
+                .wait_sse_from(&mut self.cursor, Duration::from_secs(15));
             self.pending = if chunk.is_empty() {
                 b": keep-alive\n\n".to_vec()
             } else {
@@ -390,12 +770,19 @@ fn generate_session_token() -> String {
 }
 
 fn is_loopback_origin(origin: &str) -> bool {
-    let Some(rest) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
+    let Some(rest) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
         return false;
     };
     let authority = rest.split('/').next().unwrap_or("");
     let host = if authority.starts_with('[') {
-        authority.split(']').next().map(|h| format!("{h}]")).unwrap_or_default()
+        authority
+            .split(']')
+            .next()
+            .map(|h| format!("{h}]"))
+            .unwrap_or_default()
     } else {
         authority.split(':').next().unwrap_or("").to_string()
     };
@@ -453,9 +840,7 @@ pub fn serve_blocking(
 
     for mut req in server.incoming_requests() {
         let raw_url = req.url().to_string();
-        let (url, query) = raw_url
-            .split_once('?')
-            .unwrap_or((raw_url.as_str(), ""));
+        let (url, query) = raw_url.split_once('?').unwrap_or((raw_url.as_str(), ""));
 
         // Enforce bearer token on all API routes when remote auth is enabled.
         if let Some(expected) = &bearer_token
@@ -502,6 +887,16 @@ pub fn serve_blocking(
                     );
                 let _ = req.respond(resp);
             }
+            ("GET", "/favicon.svg") => {
+                let resp = tiny_http::Response::from_string(
+                        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path fill="#55e7ff" d="M32 2 60 18v28L32 62 4 46V18z"/><path fill="#03070c" d="m32 18 14 14-14 14-14-14z"/></svg>"##,
+                    )
+                    .with_header(
+                        tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"image/svg+xml"[..])
+                            .unwrap(),
+                    );
+                let _ = req.respond(resp);
+            }
             ("GET", "/api/health") => {
                 let resp = tiny_http::Response::from_string(health_json.clone()).with_header(
                     tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
@@ -536,7 +931,8 @@ pub fn serve_blocking(
                     }
                     None => {
                         let _ = req.respond(
-                            tiny_http::Response::from_string("diff not found").with_status_code(404),
+                            tiny_http::Response::from_string("diff not found")
+                                .with_status_code(404),
                         );
                     }
                 }
@@ -605,8 +1001,10 @@ pub fn serve_blocking(
                     .is_none_or(|h| is_loopback_origin(h.value.as_str()));
                 if !origin_ok {
                     let _ = req.respond(
-                        tiny_http::Response::from_string(r#"{"ok":false,"error":"origin rejected"}"#)
-                            .with_status_code(403),
+                        tiny_http::Response::from_string(
+                            r#"{"ok":false,"error":"origin rejected"}"#,
+                        )
+                        .with_status_code(403),
                     );
                     continue;
                 }

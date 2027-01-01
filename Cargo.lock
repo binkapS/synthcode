@@ -7778,6 +7778,7 @@ dependencies = [
  "synthcode-channels",
  "synthcode-config",
  "synthcode-voice",
+ "unicode-width 0.2.0",
 ]
 
 [[package]]
