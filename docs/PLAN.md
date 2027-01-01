@@ -477,7 +477,7 @@ Fast, GPU-accelerated native desktop application built on **GPUI** (created by Z
 ### Phase 1 — Foundation, Providers, Subagents & Headless CLI
 - [x] Configure workspace `Cargo.toml` (`license = "Apache-2.0"`) with all 10 member crates, shared lints, and feature flags.
 - [x] Implement `synthcode-config` (TOML + env + CLI layering, provider profiles, workspace root detection).
-- [x] Implement `synthcode-core` `LlmProvider` trait with **OpenAI**, **Anthropic**, **Ollama**, **`llama.cpp`**, **vLLM**, and **Custom OpenAI-compatible** adapters *(streaming SSE deltas pending)*.
+- [x] Implement `synthcode-core` `LlmProvider` trait with **OpenAI**, **Anthropic**, **Ollama**, **`llama.cpp`**, **vLLM**, and **Custom OpenAI-compatible** adapters (streaming SSE text deltas wired to `TokenDelta`).
 - [x] Implement `synthcode-tools`: `read_file`, `edit_file`, `apply_patch`, `write_file`, `search_code`, `list_dir`, `run_command`, `git_ops`, `undo_edit`, and **subagent tools** (`spawn_subagent`, `send_to_subagent`, `list_subagents`, `stop_subagent`) with workspace confinement, atomic writes, and depth/concurrency guards.
 - [x] Implement agent loop, subagent orchestrator, approval state machine, JSONL session persistence, and `synthcode-channels` event/command contract.
 - [x] Implement `synthcode-cli` (`prompt`, `config`, `sessions`, `resume`, `undo`, `--provider`, `--model`, `--read-only`, `--auto-edit`, `--format json`).
@@ -494,7 +494,7 @@ Fast, GPU-accelerated native desktop application built on **GPUI** (created by Z
 
 ### Phase 3 — TUI Interface
 - [x] Build `synthcode-tui` (`TuiState` reducer + optional `ratatui` + `crossterm` `--features terminal` renderer) on `HarnessCommand`/`HarnessEvent`.
-- [x] Add timeline, subagent status map, approval prompt state, diff viewer toggle, mute toggle, Phonon voice catalog, and Moonshine STT transcript state *(interactive key-event dispatch loop pending)*.
+- [x] Add timeline, subagent status map, approval prompt state, diff viewer toggle, mute toggle, Phonon voice catalog, and Moonshine STT transcript state, plus an interactive key/mouse event loop (`run_interactive`, feature-gated terminal UI).
 - **Exit criteria:** Full interactive edit-approve-diff-undo-subagent-voice workflow works smoothly over SSH/terminal.
 
 ### Phase 4 — WebUI Interface
