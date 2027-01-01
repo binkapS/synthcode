@@ -1,1 +1,319 @@
-//! Keyboard-first terminal UI over `synthcode-channels` (Phase 3).
+//! Keyboard-first terminal UI over `synthcode-channels` (Apache-2.0).
+//!
+//! `TuiState` is a pure state reducer that works everywhere (including protocol parity tests).
+//! Enable `--features terminal` for the live `ratatui` + `crossterm` renderer.
+
+use std::collections::BTreeMap;
+use synthcode_channels::{HarnessEvent, SttStatus, VoiceStatus};
+use synthcode_config::PermissionMode;
+use synthcode_voice::catalog::{self, VoiceEntry};
+
+#[derive(Debug, Clone)]
+pub struct TimelineItem {
+    pub kind: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubagentSummary {
+    pub id: String,
+    pub role: String,
+    pub status: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingApproval {
+    pub call_id: String,
+    pub reason: String,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TuiState {
+    pub workspace: String,
+    pub provider: String,
+    pub model: String,
+    pub mode: PermissionMode,
+    pub show_diff: bool,
+    pub show_voices: bool,
+    pub voice_muted: bool,
+    pub active_voice: String,
+    pub voice_status: VoiceStatus,
+    pub stt_status: SttStatus,
+    pub input: String,
+    pub timeline: Vec<TimelineItem>,
+    pub diffs: BTreeMap<String, String>,
+    pub subagents: BTreeMap<String, SubagentSummary>,
+    pub pending_approval: Option<PendingApproval>,
+    pub voice_catalog: Vec<VoiceEntry>,
+    pub status_line: String,
+}
+
+impl TuiState {
+    pub fn new(workspace: impl Into<String>, provider: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            workspace: workspace.into(),
+            provider: provider.into(),
+            model: model.into(),
+            mode: PermissionMode::Ask,
+            show_diff: false,
+            show_voices: false,
+            voice_muted: false,
+            active_voice: catalog::DEFAULT_VOICE_ID.to_string(),
+            voice_status: VoiceStatus::Idle,
+            stt_status: SttStatus::Idle,
+            input: String::new(),
+            timeline: Vec::new(),
+            diffs: BTreeMap::new(),
+            subagents: BTreeMap::new(),
+            pending_approval: None,
+            voice_catalog: catalog::builtin_voices(),
+            status_line: "Ctrl+D diff | Ctrl+M mute | Ctrl+U undo | Esc stop".to_string(),
+        }
+    }
+
+    pub fn apply_event(&mut self, event: &HarnessEvent) {
+        match event {
+            HarnessEvent::TurnStarted { turn_id } => {
+                self.status_line = format!("turn {turn_id} running...");
+            }
+            HarnessEvent::TokenDelta { text, .. } => {
+                if let Some(last) = self.timeline.last_mut()
+                    && last.kind == "assistant"
+                {
+                    last.text.push_str(text);
+                } else {
+                    self.timeline.push(TimelineItem {
+                        kind: "assistant".to_string(),
+                        text: text.clone(),
+                    });
+                }
+            }
+            HarnessEvent::ToolRequested { tool, summary, .. } => {
+                self.timeline.push(TimelineItem {
+                    kind: "tool".to_string(),
+                    text: format!("[tool] {tool}: {summary}"),
+                });
+            }
+            HarnessEvent::ToolCompleted {
+                ok, output_summary, ..
+            } => {
+                let tag = if *ok { "ok" } else { "err" };
+                self.timeline.push(TimelineItem {
+                    kind: "tool_result".to_string(),
+                    text: format!("[{tag}] {output_summary}"),
+                });
+            }
+            HarnessEvent::SubagentEvent {
+                subagent_id,
+                role,
+                status,
+                summary,
+                ..
+            } => {
+                self.subagents.insert(
+                    subagent_id.clone(),
+                    SubagentSummary {
+                        id: subagent_id.clone(),
+                        role: role.clone(),
+                        status: status.clone(),
+                        summary: summary.clone(),
+                    },
+                );
+            }
+            HarnessEvent::DiffUpdated { path, unified_diff } => {
+                self.diffs.insert(path.clone(), unified_diff.clone());
+                self.show_diff = true;
+            }
+            HarnessEvent::ApprovalRequired {
+                call_id,
+                reason,
+                preview,
+            } => {
+                self.pending_approval = Some(PendingApproval {
+                    call_id: call_id.clone(),
+                    reason: reason.clone(),
+                    preview: preview.clone(),
+                });
+            }
+            HarnessEvent::VoiceState {
+                status, voice_id, ..
+            } => {
+                self.voice_status = *status;
+                if let Some(v) = voice_id {
+                    self.active_voice = v.clone();
+                }
+            }
+            HarnessEvent::SttState {
+                status, final_text, ..
+            } => {
+                self.stt_status = *status;
+                if let Some(t) = final_text {
+                    if !self.input.is_empty() {
+                        self.input.push(' ');
+                    }
+                    self.input.push_str(t);
+                }
+            }
+            HarnessEvent::TurnFinished { stats, .. } => {
+                self.status_line = format!(
+                    "done: {} tool call(s), {} ms",
+                    stats.tool_calls, stats.duration_ms
+                );
+            }
+            HarnessEvent::Error { message, .. } => {
+                self.timeline.push(TimelineItem {
+                    kind: "error".to_string(),
+                    text: format!("[error] {message}"),
+                });
+            }
+            HarnessEvent::AudioChunk { .. } => {}
+        }
+    }
+
+    pub fn toggle_diff(&mut self) {
+        self.show_diff = !self.show_diff;
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.voice_muted = !self.voice_muted;
+    }
+
+    pub fn clear_approval(&mut self) -> Option<PendingApproval> {
+        self.pending_approval.take()
+    }
+}
+
+#[cfg(feature = "terminal")]
+pub mod terminal_ui {
+    use super::TuiState;
+    use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+    use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+    use crossterm::execute;
+    use ratatui::Terminal;
+    use ratatui::backend::CrosstermBackend;
+    use ratatui::layout::{Constraint, Direction, Layout};
+    use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+    use std::io;
+    use std::time::Duration;
+
+    pub fn render_once(state: &TuiState) -> io::Result<()> {
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen)?;
+        let backend = CrosstermBackend::new(stdout);
+        let mut terminal = Terminal::new(backend)?;
+
+        loop {
+            terminal.draw(|f| {
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(3),
+                        Constraint::Min(8),
+                        Constraint::Length(3),
+                    ])
+                    .split(f.area());
+
+                let header = format!(
+                    " synthcode | {} | {}:{} | {:?} | voice: {} ({}) ",
+                    state.workspace,
+                    state.provider,
+                    state.model,
+                    state.mode,
+                    state.active_voice,
+                    if state.voice_muted { "muted" } else { "on" }
+                );
+                f.render_widget(
+                    Paragraph::new(header).block(Block::default().borders(Borders::ALL)),
+                    chunks[0],
+                );
+
+                let body_text = state
+                    .timeline
+                    .iter()
+                    .map(|item| item.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                f.render_widget(
+                    Paragraph::new(body_text)
+                        .wrap(Wrap { trim: false })
+                        .block(Block::default().title("Timeline").borders(Borders::ALL)),
+                    chunks[1],
+                );
+
+                f.render_widget(
+                    Paragraph::new(state.status_line.as_str())
+                        .block(Block::default().title("Status").borders(Borders::ALL)),
+                    chunks[2],
+                );
+            })?;
+
+            if event::poll(Duration::from_millis(100))?
+                && let Event::Key(key) = event::read()?
+                && (key.code == KeyCode::Esc
+                    || (key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)))
+            {
+                break;
+            }
+        }
+
+        disable_raw_mode()?;
+        execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+        terminal.show_cursor()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use synthcode_channels::TurnStats;
+
+    #[test]
+    fn reducer_tracks_tokens_diffs_subagents_and_stt() {
+        let mut st = TuiState::new(".", "ollama", "qwen2.5-coder:14b");
+        st.apply_event(&HarnessEvent::TokenDelta {
+            turn_id: 1,
+            text: "Hello ".into(),
+        });
+        st.apply_event(&HarnessEvent::TokenDelta {
+            turn_id: 1,
+            text: "world".into(),
+        });
+        assert_eq!(st.timeline.len(), 1);
+        assert_eq!(st.timeline[0].text, "Hello world");
+
+        st.apply_event(&HarnessEvent::DiffUpdated {
+            path: "src/lib.rs".into(),
+            unified_diff: "+line".into(),
+        });
+        assert!(st.show_diff);
+        assert!(st.diffs.contains_key("src/lib.rs"));
+
+        st.apply_event(&HarnessEvent::SubagentEvent {
+            subagent_id: "sub-1".into(),
+            role: "explorer".into(),
+            status: "running".into(),
+            summary: "searching".into(),
+            touched_files: vec![],
+        });
+        assert_eq!(st.subagents.len(), 1);
+
+        st.apply_event(&HarnessEvent::SttState {
+            status: SttStatus::Idle,
+            partial_text: None,
+            final_text: Some("fix the bug".into()),
+        });
+        assert_eq!(st.input, "fix the bug");
+
+        st.apply_event(&HarnessEvent::TurnFinished {
+            turn_id: 1,
+            summary: "ok".into(),
+            stats: TurnStats::default(),
+        });
+        assert!(st.status_line.contains("done:"));
+    }
+}

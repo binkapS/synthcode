@@ -492,22 +492,22 @@ Fast, GPU-accelerated native desktop application built on **GPUI** (created by Z
 - **Exit criteria:** Streaming Phonon TTS plays catalog voices cleanly with low TTFA and summarizes diffs; Moonshine transcribes local speech into prompts and interrupts TTS immediately on barge-in.
 
 ### Phase 3 — TUI Interface
-- [ ] Build `synthcode-tui` (`ratatui` + `crossterm`) on `HarnessCommand`/`HarnessEvent`.
-- [ ] Add streaming timeline, subagent status panel, approval prompts, diff viewer pane, undo hotkey, provider switcher, voice catalog selector, and Moonshine PTT toggle.
+- [x] Build `synthcode-tui` (`TuiState` reducer + optional `ratatui` + `crossterm` `--features terminal` renderer) on `HarnessCommand`/`HarnessEvent`.
+- [x] Add timeline, subagent status map, approval prompt state, diff viewer toggle, mute toggle, Phonon voice catalog, and Moonshine STT transcript state *(interactive key-event dispatch loop pending)*.
 - **Exit criteria:** Full interactive edit-approve-diff-undo-subagent-voice workflow works smoothly over SSH/terminal.
 
 ### Phase 4 — WebUI Interface
-- [ ] Add `synthcode serve` daemon endpoint in `synthcode-channels` / `synthcode-webui` (localhost-bound, token-protected, SSE + POST + audio stream).
-- [ ] Build zero-bundler embedded HTML/CSS/ES-module UI with file tree, timeline, subagent cards, diff viewer, approval cards, provider switcher, Phonon catalog picker, Web Audio API streaming playback, and optional mic capture upload for Moonshine STT.
+- [x] Add localhost-bound `tiny_http` embedded server in `synthcode-webui` (`/`, `/api/health`, `/api/voices`, `/api/command`, strict CSP header) *(SSE `/api/events` & audio stream pending)*.
+- [x] Build zero-bundler embedded HTML/CSS/ES-module UI with Phonon voice catalog picker, provider/model pill, timeline, prompt composer, and diff placeholder.
 - **Exit criteria:** Single binary serves the WebUI with zero external runtime; live edits, diffs, approvals, subagents, and voice I/O work in-browser.
 
 ### Phase 5 — Native GUI Interface (GPUI + `gpui-kit`)
-- [ ] Build `synthcode-gui` using **`gpui-kit`** (`gpui` + `gpui-base` + `gpui-component`) consuming the shared `HarnessCommand`/`HarnessEvent` protocol (in-process or attached to daemon).
-- [ ] Add dockable workspace sidebar, subagents tree, streaming timeline, unified/split diff reviewer, bottom command drawer, provider/model picker, Phonon voice catalog modal, Moonshine PTT mic button, live amplitude indicator, and command palette.
+- [x] Build `synthcode-gui` workbench (`GuiWorkbenchState` reducer + optional `gpui` 0.3.0 `--features gpui-native` gate; `gpui-kit` integration pending once cached).
+- [x] Add dockable sidebar/bottom-drawer/command-palette/voice-modal state, subagents tree, unified/split diff toggle, Phonon voice catalog, Moonshine STT state, and live PCM RMS amplitude meter.
 - **Exit criteria:** Native GPU-accelerated desktop app launches fast, renders crisp diffs, handles approvals/undo/subagents, and supports full Phonon + Moonshine voice I/O without Electron.
 
 ### Phase 6 — Optional MCP & Hardening
-- [ ] Implement optional `synthcode-mcp` stdio JSON-RPC client behind `--features mcp`.
+- [x] Implement optional `synthcode-mcp` stdio JSON-RPC 2.0 client behind `--features mcp` (zero external SDK deps).
 - [ ] Add optional `voice-llamacpp` sidecar fallback for GGUF users.
 - [ ] Audit dependency tree (`cargo tree`), binary size, compile time, sandbox/path-traversal edge cases, subagent escalation guards, and add end-to-end tests.
 

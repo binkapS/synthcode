@@ -3,3 +3,11 @@ name = "synthcode-webui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+synthcode-channels = { workspace = true }
+synthcode-config = { workspace = true }
+synthcode-voice = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tiny_http = "0.12.0"
