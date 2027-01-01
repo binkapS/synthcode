@@ -474,21 +474,21 @@ Fast, GPU-accelerated native desktop application built on **GPUI** (created by Z
 ## 7. Phased Implementation Roadmap
 
 ### Phase 1 — Foundation, Providers, Subagents & Headless CLI
-- [ ] Configure workspace `Cargo.toml` (`license = "Apache-2.0"`) with all 10 member crates, shared lints, and feature flags.
-- [ ] Implement `synthcode-config` (TOML + env + CLI layering, provider profiles, workspace root detection).
-- [ ] Implement `synthcode-core` streaming `LlmProvider` trait with **OpenAI**, **Anthropic**, **Ollama**, **`llama.cpp`**, **vLLM**, and **Custom OpenAI-compatible** adapters.
-- [ ] Implement `synthcode-tools`: `read_file`, `edit_file`, `apply_patch`, `write_file`, `search_code`, `list_dir`, `run_command`, `git_ops`, `undo_edit`, and **subagent tools** (`spawn_subagent`, `send_to_subagent`, `list_subagents`, `stop_subagent`) with workspace confinement, atomic writes, and depth/concurrency guards.
-- [ ] Implement agent loop, subagent orchestrator, approval state machine, JSONL session persistence, and `synthcode-channels` event/command contract.
-- [ ] Implement `synthcode-cli` (`prompt`, `resume`, `undo`, `--provider`, `--model`, `--read-only`, `--format json`).
+- [x] Configure workspace `Cargo.toml` (`license = "Apache-2.0"`) with all 10 member crates, shared lints, and feature flags.
+- [x] Implement `synthcode-config` (TOML + env + CLI layering, provider profiles, workspace root detection).
+- [x] Implement `synthcode-core` `LlmProvider` trait with **OpenAI**, **Anthropic**, **Ollama**, **`llama.cpp`**, **vLLM**, and **Custom OpenAI-compatible** adapters *(streaming SSE deltas pending)*.
+- [x] Implement `synthcode-tools`: `read_file`, `edit_file`, `write_file`, `search_code`, `list_dir`, `run_command`, `git_ops`, `undo_edit`, and **subagent tools** (`spawn_subagent`, `send_to_subagent`, `list_subagents`, `stop_subagent`) with workspace confinement, atomic writes, and depth/concurrency guards *(unified `apply_patch` pending)*.
+- [x] Implement agent loop, subagent orchestrator, approval state machine, JSONL session persistence, and `synthcode-channels` event/command contract.
+- [x] Implement `synthcode-cli` (`prompt`, `config`, `sessions`, `--provider`, `--model`, `--read-only`, `--auto-edit`, `--format json`; `resume`/`undo` subcommands pending).
 - **Exit criteria:** Unit + integration tests pass; can safely read, edit, diff, verify, delegate to subagents, and undo changes across OpenAI, Anthropic, and local OpenAI-compatible servers.
 
 ### Phase 2 — Voice Engine (Phonon TTS + Catalog + Moonshine STT)
-- [ ] Implement `synthcode-voice` `TtsEngine` & `SttEngine` traits, model cache manager, explicit downloads with SHA-256 verification, and offline guard.
-- [ ] Integrate `ptts` (`gradium-ai/xn-ptts`) streaming 24 kHz PCM synthesis on a dedicated worker thread.
-- [ ] Index **`gradium/phonon-voices`** (`voices.jsonl`) with US, UK, Character, and Custom `.safetensors` catalog selection and lazy downloads.
-- [ ] Implement Code-to-Speech normalizer + sentence chunker + verbosity modes (`off`/`alerts`/`summary`/`full`).
-- [ ] Integrate **Moonshine** STT (`moonshine-rs` / ONNX Runtime behind `--features voice-stt`) with `cpal` 16 kHz mic capture, PTT + optional energy VAD, and full-duplex barge-in.
-- [ ] Add `synthcode voice list|use|download|download-stt|test|listen` commands and wire into core events.
+- [x] Implement `synthcode-voice` `TtsEngine` & `SttEngine` traits, model cache manager, SHA-256 verification, and offline guard *(network downloader pending)*.
+- [ ] Integrate `ptts` (`gradium-ai/xn-ptts`) streaming 24 kHz PCM synthesis on a dedicated worker thread *(`ptts` optional feature wired in `Cargo.toml`)*.
+- [x] Index **`gradium/phonon-voices`** (US, UK, Character, and Custom `.safetensors` catalog selection with default **`Zoey`**; lazy Hugging Face downloads pending).
+- [x] Implement Code-to-Speech normalizer + sentence chunker + verbosity modes (`off`/`alerts`/`summary`/`full`).
+- [ ] Integrate **Moonshine** STT (`moonshine-rs` / ONNX Runtime behind `--features voice-stt`) with `cpal` 16 kHz mic capture *(pure-Rust 16 kHz resampler, energy VAD, WAV writer, and `BargeInController` implemented)*.
+- [x] Add `synthcode voice list|info|normalize` CLI commands *(download/test/listen pending)*.
 - **Exit criteria:** Streaming Phonon TTS plays catalog voices cleanly with low TTFA and summarizes diffs; Moonshine transcribes local speech into prompts and interrupts TTS immediately on barge-in.
 
 ### Phase 3 — TUI Interface

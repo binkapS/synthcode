@@ -3,3 +3,17 @@ name = "synthcode-voice"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[features]
+default = []
+# Enable native pure-Rust Phonon TTS inference (`gradium-ai/xn-ptts`).
+phonon-native = ["dep:ptts"]
+# Placeholder feature for Moonshine ONNX Runtime STT (`moonshine-rs` / `ort`).
+voice-stt = []
+
+[dependencies]
+synthcode-config = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+sha2 = "0.10.9"
+ptts = { version = "0.4.2", optional = true }

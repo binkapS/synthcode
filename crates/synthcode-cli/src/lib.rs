@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicBool;
 use synthcode_channels::HarnessEvent;
 use synthcode_config::{Config, PermissionMode};
 use synthcode_core::{Harness, session};
+use synthcode_voice::{cache::VoicePaths, catalog, filter::normalize_for_speech};
 
 const HELP: &str = "\
 synthcode — minimal Rust code-editing harness (Apache-2.0)
@@ -14,6 +15,9 @@ USAGE:
   synthcode [OPTIONS] [PROMPT...]
   synthcode sessions
   synthcode config
+  synthcode voice list [--group us|uk|character|custom] [--query <TEXT>]
+  synthcode voice info
+  synthcode voice normalize <TEXT...>
 
 OPTIONS:
   --provider <ID>     openai | anthropic | ollama | llamacpp | vllm | custom.<name>
@@ -50,6 +54,8 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let format: String = pargs
         .opt_value_from_str("--format")?
         .unwrap_or_else(|| "text".to_string());
+    let group: Option<String> = pargs.opt_value_from_str("--group")?;
+    let query: Option<String> = pargs.opt_value_from_str("--query")?;
     let max_steps: usize = pargs.opt_value_from_str("--max-steps")?.unwrap_or(16);
 
     let rest = pargs.finish();
@@ -75,6 +81,54 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             } else {
                 for id in ids {
                     println!("{id}");
+                }
+            }
+            return Ok(0);
+        }
+        "voice" => {
+            let sub = rest.get(1).map(|s| s.to_string_lossy()).unwrap_or_default();
+            let paths = VoicePaths::default_locations();
+            match sub.as_ref() {
+                "list" => {
+                    let g = group.as_deref().and_then(|s| match s {
+                        "us" => Some(catalog::VoiceGroup::Us),
+                        "uk" => Some(catalog::VoiceGroup::Uk),
+                        "character" => Some(catalog::VoiceGroup::Character),
+                        "custom" => Some(catalog::VoiceGroup::Custom),
+                        _ => None,
+                    });
+                    let all = catalog::list_catalog(&paths.voices_dir);
+                    let filtered = catalog::filter_catalog(&all, g, query.as_deref());
+                    for v in filtered {
+                        let mark = if v.id == cfg.voice.default_voice {
+                            "*"
+                        } else {
+                            " "
+                        };
+                        let state = if v.cached { "cached" } else { "remote" };
+                        println!("{mark} {:<28} {:<10} {:<10} {state}", v.id, format!("{:?}", v.group), format!("{:?}", v.gender));
+                    }
+                }
+                "normalize" => {
+                    let raw = rest[2..]
+                        .iter()
+                        .map(|s| s.to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    println!("{}", normalize_for_speech(&raw, cfg.voice.verbosity));
+                }
+                _ => {
+                    println!(
+                        "tts_model: {}\ndefault_voice: {}\nstt_model: {}\nverbosity: {:?}\noffline: {}\nphonon_dir: {}\nvoices_dir: {}\nmoonshine_dir: {}",
+                        catalog::PHONON_MODEL_REPO,
+                        cfg.voice.default_voice,
+                        cfg.voice.stt_model,
+                        cfg.voice.verbosity,
+                        cfg.voice.offline,
+                        paths.phonon_model_dir.display(),
+                        paths.voices_dir.display(),
+                        paths.moonshine_preset_dir(&cfg.voice.stt_model).display(),
+                    );
                 }
             }
             return Ok(0);

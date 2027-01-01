@@ -9,5 +9,6 @@ synthcode-config = { workspace = true }
 synthcode-channels = { workspace = true }
 synthcode-tools = { workspace = true }
 synthcode-core = { workspace = true }
+synthcode-voice = { workspace = true }
 pico-args = { workspace = true }
 serde_json = { workspace = true }
