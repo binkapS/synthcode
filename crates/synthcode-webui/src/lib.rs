@@ -24,7 +24,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
   <meta name="theme-color" content="#03070c" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <title>Synthcode — Workbench</title>
-  <style>
+  <style nonce="__SYNTHCODE_NONCE__">
     :root {
       color-scheme: dark;
       /* Spec semantic tokens (§2.1) — literals live only in this palette block. */
@@ -311,6 +311,12 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     .btn:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible, .suggestion:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
     .diff-toggle { margin-left:auto; padding:2px 6px; font:7px var(--mono); }
     .diff-file-row { display:flex; align-items:center; gap:8px; }
+    .reconnect-btn { padding:2px 6px; border:none; background:transparent; color:inherit; font:inherit; letter-spacing:inherit; text-transform:uppercase; cursor:pointer; }
+    .control-row { display:flex; gap:6px; margin-top:8px; flex-wrap:wrap; }
+    .search-inline { margin:0; flex:1; min-width:0; }
+    .voices-list { margin-top:7px; max-height:105px; overflow:auto; }
+    .status-dot-inline { display:inline-block; width:5px; height:5px; margin-right:5px; }
+    .statusbar-tail { margin-left:auto; }
     @media(prefers-reduced-motion:reduce) { *,*::before,*::after { animation-duration:.001ms!important; animation-iteration-count:1!important; transition-duration:.001ms!important; scroll-behavior:auto!important; } .hud-scanlines { display:none; } }
   </style>
 </head>
@@ -323,7 +329,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
       <div class="brand"><span class="brand-mark">✳</span><span>SYNTHCODE<small>AGENT WORKBENCH</small></span></div>
       <div class="workspace-name" id="workspace-name">WORKSPACE / loading</div>
       <div class="top-spacer"></div>
-      <div class="live"><span class="dot" id="connection-dot" data-state="connecting"></span><button class="btn" id="reconnect-btn" style="padding:2px 6px;border:none;background:transparent;color:inherit;font:inherit;letter-spacing:inherit;text-transform:uppercase;cursor:pointer" title="Reconnect event stream">Connecting…</button></div>
+      <div class="live"><span class="dot" id="connection-dot" data-state="connecting"></span><button class="btn reconnect-btn" id="reconnect-btn" title="Reconnect event stream">Connecting…</button></div>
       <div class="top-actions">
         <select id="provider" aria-label="Provider"><option value="ollama">Ollama</option><option value="llamacpp">llama.cpp</option><option value="vllm">vLLM</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option></select>
         <select id="mode" aria-label="Permission mode"><option value="ask">Ask before edits</option><option value="read-only">Read only</option><option value="auto-edit">Auto edit</option><option value="trusted">Trusted</option></select>
@@ -346,28 +352,28 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         <div>
           <div class="eyebrow">Voice output</div>
           <div class="voice-line">Selected voice &nbsp;<b id="voice-pill">Zoey</b></div>
-          <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
+          <div class="control-row">
             <button class="btn" id="audio-btn">Enable audio</button>
             <button class="btn" id="mute-btn">Mute</button>
             <button class="btn" id="download-voice-btn">Download voice</button>
           </div>
-          <div style="display:flex;gap:6px;margin-top:8px">
-            <input class="search" id="speak-text" placeholder="Text to speak..." style="margin:0;flex:1;min-width:0" />
+          <div class="control-row">
+            <input class="search search-inline" id="speak-text" placeholder="Text to speak..." />
             <button class="btn" id="speak-btn">Speak</button>
           </div>
-          <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
+          <div class="control-row">
             <button class="btn" id="start-listen-btn">Start listening</button>
             <button class="btn" id="stop-listen-btn">Stop listening</button>
           </div>
-          <ul class="list" id="voices" style="margin-top:7px;max-height:105px;overflow:auto"></ul>
+          <ul class="list voices-list" id="voices"></ul>
         </div>
         <div>
           <div class="eyebrow">Session</div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <div class="control-row">
             <button class="btn" id="new-session-btn">New session</button>
           </div>
-          <div style="display:flex;gap:6px;margin-top:8px">
-            <input class="search" id="session-id" placeholder="Session id..." style="margin:0;flex:1;min-width:0" />
+          <div class="control-row">
+            <input class="search search-inline" id="session-id" placeholder="Session id..." />
             <button class="btn" id="load-session-btn">Load</button>
           </div>
         </div>
@@ -418,9 +424,9 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         <div class="panel"><div class="panel-head"><span class="panel-title">Safety</span><span class="count">ENABLED</span></div><div class="voice-line">Workspace-scoped tools<br>Edits are reversible<br>Approvals required in Ask mode</div></div>
       </aside>
     </main>
-    <footer class="statusbar"><span class="status-live"><span class="dot" id="status-dot" data-state="connecting" style="display:inline-block;width:5px;height:5px;margin-right:5px"></span><span id="status" data-state="connecting">Connecting…</span></span><span id="voice-status">Voice idle</span><span style="margin-left:auto">SYNTHCODE · LOCAL-FIRST AGENT</span></footer>
+    <footer class="statusbar"><span class="status-live"><span class="dot status-dot-inline" id="status-dot" data-state="connecting"></span><span id="status" data-state="connecting">Connecting…</span></span><span id="voice-status">Voice idle</span><span class="statusbar-tail">SYNTHCODE · LOCAL-FIRST AGENT</span></footer>
   </div>
-  <script type="module">
+  <script type="module" nonce="__SYNTHCODE_NONCE__">
     const TOKEN = "__SYNTHCODE_TOKEN__";
     const BEARER = "__SYNTHCODE_BEARER__";
     const authHeaders = () => {
@@ -1110,6 +1116,52 @@ fn generate_session_token() -> String {
     format!("sc-{nanos:x}-{:x}", std::process::id())
 }
 
+fn generate_nonce() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let c = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("scn-{nanos:x}-{c:x}-{:x}", std::process::id())
+}
+
+fn host_name(host: &str) -> &str {
+    let h = host.trim();
+    if h.starts_with('[') {
+        if let Some(end) = h.find(']') {
+            return &h[..=end];
+        }
+        return h;
+    }
+    match h.rsplit_once(':') {
+        Some((name, port)) if !name.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => name,
+        _ => h,
+    }
+}
+
+fn is_allowed_host(host: Option<&str>, bind_addr: &str, allow_remote_auth: bool) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
+    let name = host_name(host);
+    let is_loopback = matches!(name, "localhost" | "127.0.0.1" | "[::1]" | "::1");
+    if is_loopback {
+        return true;
+    }
+    if allow_remote_auth {
+        let bind_host = host_name(bind_addr);
+        if !bind_host.is_empty()
+            && !matches!(bind_host, "0.0.0.0" | "[::]" | "::")
+            && name.eq_ignore_ascii_case(bind_host)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_loopback_origin(origin: &str) -> bool {
     let Some(rest) = origin
         .strip_prefix("http://")
@@ -1160,6 +1212,19 @@ fn list_workspace_files() -> Vec<String> {
     out
 }
 
+fn render_index_html(token: &str, bearer_for_html: &str, nonce: &str) -> String {
+    INDEX_HTML
+        .replace("__SYNTHCODE_TOKEN__", token)
+        .replace("__SYNTHCODE_BEARER__", bearer_for_html)
+        .replace("__SYNTHCODE_NONCE__", nonce)
+}
+
+fn csp_header_value(nonce: &str) -> String {
+    format!(
+        "default-src 'self'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; img-src 'self' data:; media-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    )
+}
+
 /// Runs the embedded WebUI HTTP server bound strictly to `127.0.0.1` by default.
 /// Flips `cancel_flag` immediately on `CancelTurn` without waiting for the worker thread.
 /// When `bearer_token` is `Some`, every API endpoint requires `Authorization: Bearer <token>`
@@ -1173,11 +1238,28 @@ pub fn serve_blocking(
     bearer_token: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let server = tiny_http::Server::http(bind_addr).map_err(|e| e.to_string())?;
+    serve_on(
+        server,
+        bind_addr,
+        cfg,
+        hub,
+        on_command,
+        cancel_flag,
+        bearer_token,
+    )
+}
+
+fn serve_on(
+    server: tiny_http::Server,
+    bind_addr: &str,
+    cfg: Config,
+    hub: EventHub,
+    on_command: Arc<Mutex<Vec<HarnessCommand>>>,
+    cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+    bearer_token: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let token = generate_session_token();
     let bearer_for_html = bearer_token.clone().unwrap_or_default();
-    let html_with_token = INDEX_HTML
-        .replace("__SYNTHCODE_TOKEN__", &token)
-        .replace("__SYNTHCODE_BEARER__", &bearer_for_html);
     let health_json = serde_json::to_string(&health_payload(&cfg))?;
     let voices_dir = synthcode_voice::cache::VoicePaths::default_locations().voices_dir;
     let voices_json = serde_json::to_string(&catalog::list_catalog(&voices_dir))?;
@@ -1185,6 +1267,19 @@ pub fn serve_blocking(
     for mut req in server.incoming_requests() {
         let raw_url = req.url().to_string();
         let (url, query) = raw_url.split_once('?').unwrap_or((raw_url.as_str(), ""));
+
+        let host = req
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("Host"))
+            .map(|h| h.value.as_str());
+        if !is_allowed_host(host, bind_addr, bearer_token.is_some()) {
+            let _ = req.respond(
+                tiny_http::Response::from_string(r#"{"ok":false,"error":"host not allowed"}"#)
+                    .with_status_code(403),
+            );
+            continue;
+        }
 
         // Enforce bearer token on all API routes and the index when remote auth is enabled.
         if let Some(expected) = &bearer_token
@@ -1214,7 +1309,10 @@ pub fn serve_blocking(
 
         match (req.method().as_str(), url) {
             ("GET", "/") | ("GET", "/index.html") => {
-                let resp = tiny_http::Response::from_string(html_with_token.clone())
+                let nonce = generate_nonce();
+                let html = render_index_html(&token, &bearer_for_html, &nonce);
+                let csp = csp_header_value(&nonce);
+                let resp = tiny_http::Response::from_string(html)
                     .with_header(
                         tiny_http::Header::from_bytes(
                             &b"Content-Type"[..],
@@ -1223,11 +1321,8 @@ pub fn serve_blocking(
                         .unwrap(),
                     )
                     .with_header(
-                        tiny_http::Header::from_bytes(
-                            &b"Content-Security-Policy"[..],
-                            &b"default-src 'self' 'unsafe-inline'"[..],
-                        )
-                        .unwrap(),
+                        tiny_http::Header::from_bytes(&b"Content-Security-Policy"[..], csp.as_bytes())
+                            .unwrap(),
                     );
                 let _ = req.respond(resp);
             }
@@ -1383,8 +1478,39 @@ pub fn serve_blocking(
                     );
                     continue;
                 }
-                let mut body = String::new();
-                let _ = req.as_reader().take(256 * 1024).read_to_string(&mut body);
+                const MAX_CMD_BODY: usize = 256 * 1024;
+                let mut body_bytes = Vec::new();
+                let mut limited = req.as_reader().take((MAX_CMD_BODY + 1) as u64);
+                if limited.read_to_end(&mut body_bytes).is_err() {
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(
+                            r#"{"ok":false,"error":"failed to read body"}"#,
+                        )
+                        .with_status_code(400),
+                    );
+                    continue;
+                }
+                if body_bytes.len() > MAX_CMD_BODY {
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(
+                            r#"{"ok":false,"error":"request body too large"}"#,
+                        )
+                        .with_status_code(413),
+                    );
+                    continue;
+                }
+                let body = match String::from_utf8(body_bytes) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        let _ = req.respond(
+                            tiny_http::Response::from_string(
+                                r#"{"ok":false,"error":"invalid utf-8 body"}"#,
+                            )
+                            .with_status_code(400),
+                        );
+                        continue;
+                    }
+                };
                 match serde_json::from_str::<HarnessCommand>(&body) {
                     Ok(cmd) => {
                         if matches!(cmd, HarnessCommand::CancelTurn) {
@@ -1555,5 +1681,236 @@ mod tests {
         assert_eq!(h.provider, "openai");
         assert_eq!(h.model, "gpt-test-model");
         assert_eq!(h.mode, "ask");
+    }
+
+    #[test]
+    fn html_nonce_is_replaced_and_csp_is_strict_per_response() {
+        let n1 = generate_nonce();
+        let n2 = generate_nonce();
+        assert_ne!(n1, n2, "two nonces must differ");
+
+        let html = render_index_html("tok123", "bear456", &n1);
+        assert!(!html.contains("__SYNTHCODE_NONCE__"));
+        assert!(!html.contains("__SYNTHCODE_TOKEN__"));
+        assert!(!html.contains("__SYNTHCODE_BEARER__"));
+        assert!(html.contains("nonce=\""));
+        assert!(html.contains(&format!(r#"<script type="module" nonce="{n1}">"#)));
+        assert!(html.contains(&format!(r#"<style nonce="{n1}">"#)));
+        assert!(html.contains("tok123"));
+        assert!(html.contains("bear456"));
+        assert!(!html.contains("style=\""), "static HTML must not use inline style attributes");
+
+        let csp = csp_header_value(&n1);
+        assert!(csp.contains(&format!("nonce-{n1}")));
+        assert!(!csp.contains("unsafe-inline"));
+        assert!(!csp.contains("unsafe-eval"));
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("script-src 'nonce-"));
+        assert!(csp.contains("style-src 'nonce-"));
+        assert!(csp.contains("connect-src 'self'"));
+        assert!(csp.contains("object-src 'none'"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+    }
+
+    #[test]
+    fn host_validation_allows_loopback_and_rejects_foreign() {
+        assert!(is_allowed_host(Some("127.0.0.1:7878"), "127.0.0.1:7878", false));
+        assert!(is_allowed_host(Some("localhost:7878"), "127.0.0.1:7878", false));
+        assert!(is_allowed_host(Some("[::1]:7878"), "127.0.0.1:7878", false));
+        assert!(!is_allowed_host(Some("evil.example.com:7878"), "127.0.0.1:7878", false));
+        assert!(!is_allowed_host(Some("evil.example.com"), "127.0.0.1:7878", false));
+        assert!(!is_allowed_host(None, "127.0.0.1:7878", false));
+    }
+
+    #[test]
+    fn host_validation_allows_configured_remote_host_only_with_auth() {
+        let bind = "192.168.1.10:8787";
+        assert!(!is_allowed_host(Some("192.168.1.10:8787"), bind, false));
+        assert!(is_allowed_host(Some("192.168.1.10:8787"), bind, true));
+        assert!(is_allowed_host(Some("192.168.1.10"), bind, true));
+        assert!(!is_allowed_host(Some("evil.example.com:8787"), bind, true));
+        // loopback still allowed
+        assert!(is_allowed_host(Some("localhost:8787"), bind, true));
+    }
+
+    fn spawn_test_server(
+        bearer_token: Option<String>,
+    ) -> (String, std::thread::JoinHandle<()>, Arc<std::sync::atomic::AtomicBool>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = match server.server_addr() {
+            tiny_http::ListenAddr::IP(sa) => sa.to_string(),
+            _ => panic!("unexpected listen addr"),
+        };
+        let bind_addr = addr.clone();
+        let hub = EventHub::new();
+        let on_command: Arc<Mutex<Vec<HarnessCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_flag2 = cancel_flag.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = serve_on(
+                server,
+                &bind_addr,
+                Config::default(),
+                hub,
+                on_command,
+                cancel_flag2,
+                bearer_token,
+            );
+        });
+        (addr, handle, cancel_flag)
+    }
+
+    fn http_request(addr: &str, req: &str) -> (u16, String, String) {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpStream;
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 8192];
+        let mut header_end: Option<usize> = None;
+        let mut content_len: Option<usize> = None;
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&buf[..pos]).to_string();
+                            content_len = headers.lines().find_map(|l| {
+                                let lower = l.to_lowercase();
+                                lower
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            });
+                            // No content-length: keep reading until EOF/timeout (connection close or chunked).
+                            if content_len.is_none() {
+                                // fall through to read until EOF
+                            }
+                        }
+                    }
+                    if let (Some(hend), Some(cl)) = (header_end, content_len) {
+                        if buf.len() >= hend + cl {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let resp = String::from_utf8_lossy(&buf).to_string();
+        let (headers, body) = resp
+            .split_once("\r\n\r\n")
+            .map(|(h, b)| (h.to_string(), b.to_string()))
+            .unwrap_or((resp.clone(), String::new()));
+        let status = headers
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, headers, body)
+    }
+
+    #[test]
+    fn bearer_auth_required_on_all_api_routes_and_index() {
+        let (addr, _handle, _flag) = spawn_test_server(Some("secret-token".to_string()));
+        let routes = [
+            ("GET", "/"),
+            ("GET", "/index.html"),
+            ("GET", "/api/health"),
+            ("GET", "/api/files"),
+            ("GET", "/api/voices"),
+            ("GET", "/api/events"),
+            ("GET", "/api/audio/stream"),
+        ];
+        for (method, path) in routes {
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            );
+            let (status, _h, body) = http_request(&addr, &req);
+            assert_eq!(status, 401, "{method} {path} should require bearer auth");
+            assert!(body.contains("unauthorized"), "{method} {path} body: {body}");
+        }
+
+        // POST /api/command without token
+        let body = r#"{"type":"cancel_turn"}"#;
+        let req = format!(
+            "POST /api/command HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (status, _h, resp_body) = http_request(&addr, &req);
+        assert_eq!(status, 401, "POST /api/command should require bearer auth");
+        assert!(resp_body.contains("unauthorized"));
+
+        // With bearer token it should pass auth (health returns 200)
+        let req = "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token\r\nConnection: close\r\n\r\n";
+        let (status, _h, body) = http_request(&addr, req);
+        assert_eq!(status, 200);
+        assert!(body.contains("\"status\":\"ok\""));
+
+        // Index with bearer token should return 200 and nonce/CSP
+        let req = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token\r\nConnection: close\r\n\r\n";
+        let (status, headers, body) = http_request(&addr, req);
+        assert_eq!(status, 200);
+        assert!(headers.to_lowercase().contains("content-security-policy:"));
+        assert!(headers.contains("nonce-"));
+        assert!(!headers.contains("unsafe-inline"));
+        assert!(!body.contains("__SYNTHCODE_NONCE__"));
+        // should not leak the real bearer into an unauthorized response; but this is authorized.
+        assert!(body.contains("secret-token"));
+    }
+
+    #[test]
+    fn post_command_body_over_limit_returns_413() {
+        let (addr, _handle, _flag) = spawn_test_server(None);
+        let big = "a".repeat(256 * 1024 + 1);
+        let req = format!(
+            "POST /api/command HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nX-Synthcode-Token: wrong\r\nContent-Length: {}\r\n\r\n{}",
+            big.len(),
+            big
+        );
+        // Note: token will be wrong, but we need to check body size handling. The token is generated
+        // inside serve_on, so we can't know it. Instead test via a server where we fetch the token
+        // from the index first.
+        let _ = req;
+        // Get token from index page
+        let (status, _h, index_body) = http_request(&addr, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        assert_eq!(status, 200);
+        let token_marker = "const TOKEN = \"";
+        let start = index_body.find(token_marker).expect("token marker") + token_marker.len();
+        let end = index_body[start..].find('"').unwrap() + start;
+        let token = &index_body[start..end];
+
+        let big_body = "x".repeat(256 * 1024 + 1);
+        let req = format!(
+            "POST /api/command HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nOrigin: http://127.0.0.1\r\nX-Synthcode-Token: {token}\r\nContent-Length: {}\r\n\r\n{}",
+            big_body.len(),
+            big_body
+        );
+        let (status, _h, body) = http_request(&addr, &req);
+        assert_eq!(status, 413);
+        assert!(body.contains("request body too large"));
+    }
+
+    #[test]
+    fn host_header_validation_rejects_foreign_host() {
+        let (addr, _handle, _flag) = spawn_test_server(None);
+        let req = "GET /api/health HTTP/1.1\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n";
+        let (status, _h, body) = http_request(&addr, req);
+        assert_eq!(status, 403);
+        assert!(body.contains("host not allowed"));
+
+        // loopback host with port is accepted
+        let req = format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", addr.split(':').next_back().unwrap());
+        let (status, _h, body) = http_request(&addr, &req);
+        assert_eq!(status, 200);
+        assert!(body.contains("\"status\":\"ok\""));
     }
 }
