@@ -20,7 +20,7 @@ Licensed under **Apache-2.0**.
 - **Multiple Frontends, One Protocol:**
   - **CLI** (`synthcode-cli`) — headless, scriptable, JSON event output, session resume, voice catalog/download.
   - **TUI** (`synthcode-tui`) — `TuiState` reducer + optional `ratatui`/`crossterm` renderer.
-  - **WebUI** (`synthcode-webui`) — embedded single-binary `tiny_http` server (zero Node.js/npm/bundler), SSE `/api/events`, 24 kHz PCM `/api/audio/stream`, strict CSP.
+  - **WebUI** (`synthcode-webui`) — embedded single-binary `tiny_http` server (zero Node.js/npm/bundler), SSE `/api/events`, 24 kHz PCM `/api/audio/stream`, local-session CSRF/origin checks, optional bearer token for remote bind.
   - **GUI** (`synthcode-gui`) — `GuiWorkbenchState` reducer + optional **GPUI / `gpui-kit`** native desktop workbench.
 - **Optional MCP:** Minimal zero-SDK stdio JSON-RPC 2.0 client (`synthcode-mcp`).
 

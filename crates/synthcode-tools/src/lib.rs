@@ -612,14 +612,18 @@ pub fn run_command_with_cancel(
     use std::time::{Duration, Instant};
 
     let command = req_str(args, "command")?;
-    let mut child = Command::new("sh")
-        .arg("-c")
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
         .arg(command)
         .current_dir(&ctx.workspace_root)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| ToolError::Command(e.to_string()))?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|e| ToolError::Command(e.to_string()))?;
 
     let max_bytes = ctx.max_command_bytes.max(1024);
     let spawn_reader = |mut pipe: Box<dyn Read + Send>| {
@@ -646,7 +650,7 @@ pub fn run_command_with_cancel(
     let started = Instant::now();
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
+            kill_child_tree(&mut child);
             let _ = child.wait();
             return Ok(ToolOutput {
                 ok: false,
@@ -656,7 +660,7 @@ pub fn run_command_with_cancel(
             });
         }
         if started.elapsed() >= timeout {
-            let _ = child.kill();
+            kill_child_tree(&mut child);
             let _ = child.wait();
             return Ok(ToolOutput {
                 ok: false,
@@ -706,6 +710,27 @@ pub fn run_command_with_cancel(
         changed_files: Vec::new(),
     })
 }
+
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        unsafe {
+            let _ = libc_kill(-(child.id() as i32), 9);
+        }
+    }
+    let _ = child.kill();
+}
+
+#[cfg(unix)]
+fn libc_kill(pid: i32, sig: i32) -> i32 {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    unsafe { kill(pid, sig) }
+}
+
+#[cfg(not(unix))]
+fn libc_kill(_pid: i32, _sig: i32) -> i32 { 0 }
 
 fn run_command(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
     let cancel = std::sync::atomic::AtomicBool::new(false);

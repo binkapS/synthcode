@@ -322,7 +322,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                         }
                     })?;
 
-                eprintln!("synthcode WebUI listening on http://{bind_addr}");
+                eprintln!("synthcode WebUI starting on http://{bind_addr}");
                 synthcode_webui::serve_blocking(
                     &bind_addr,
                     cfg,
