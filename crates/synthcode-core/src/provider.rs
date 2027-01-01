@@ -6,10 +6,46 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use synthcode_config::{ProviderKind, ResolvedProvider};
 use synthcode_tools::ToolSchema;
 use thiserror::Error;
+
+const DEFAULT_ANTHROPIC_MAX_TOKENS: u64 = 4096;
+const STREAM_READ_TIMEOUT_SECS: u64 = 120;
+const REQUEST_DEADLINE_SECS: u64 = 120;
+const MAX_SSE_PARSE_WARNINGS: usize = 5;
+const MAX_ERROR_BODY_CHARS: usize = 2_000;
+
+fn http_error_from_ureq(provider: &str, err: ureq::Error) -> ProviderError {
+    match err {
+        ureq::Error::Status(status, resp) => {
+            let body = resp.into_string().unwrap_or_default();
+            let trimmed: String = body.chars().take(MAX_ERROR_BODY_CHARS).collect();
+            let trimmed = trimmed.trim();
+            let message = if trimmed.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                format!("HTTP {status}: {trimmed}")
+            };
+            ProviderError::Http {
+                provider: provider.to_string(),
+                message,
+            }
+        }
+        other => ProviderError::Http {
+            provider: provider.to_string(),
+            message: other.to_string(),
+        },
+    }
+}
+
+fn should_send_stream_options(provider_id: &str) -> bool {
+    // Conservative: only OpenAI proper is known to support stream_options.include_usage.
+    // Ollama/llama.cpp/vLLM/custom OpenAI-compatible endpoints vary.
+    provider_id == "openai"
+}
 
 #[derive(Debug, Error)]
 pub enum ProviderError {
@@ -204,8 +240,10 @@ impl LlmProvider for OpenAiCompatProvider {
             "model": self.model,
             "messages": messages,
             "stream": true,
-            "stream_options": { "include_usage": true },
         });
+        if should_send_stream_options(&self.id) {
+            body["stream_options"] = json!({ "include_usage": true });
+        }
         if !req.tools.is_empty() {
             let tools: Vec<Value> = req
                 .tools
@@ -225,8 +263,8 @@ impl LlmProvider for OpenAiCompatProvider {
         }
 
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(std::time::Duration::from_secs(15))
-            .timeout_read(std::time::Duration::from_secs(120))
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(STREAM_READ_TIMEOUT_SECS))
             .build();
         let mut request = agent.post(&url).set("Content-Type", "application/json");
         if let Some(key) = &self.api_key {
@@ -236,16 +274,16 @@ impl LlmProvider for OpenAiCompatProvider {
             request = request.set(k, v);
         }
 
-        let resp = request.send_json(body).map_err(|e| ProviderError::Http {
-            provider: self.id.clone(),
-            message: e.to_string(),
-        })?;
+        let deadline = Instant::now() + Duration::from_secs(REQUEST_DEADLINE_SECS);
+        let resp = request
+            .send_json(body)
+            .map_err(|e| http_error_from_ureq(&self.id, e))?;
         let is_sse = resp
             .header("Content-Type")
             .is_some_and(|ct| ct.contains("text/event-stream"));
         if is_sse {
             let reader = BufReader::new(resp.into_reader());
-            return read_openai_sse_stream(&self.id, reader, cancel, on_event);
+            return read_openai_sse_stream(&self.id, reader, cancel, deadline, on_event);
         }
         let data: Value = resp.into_json().map_err(|e| ProviderError::Parse {
             provider: self.id.clone(),
@@ -266,23 +304,32 @@ pub fn read_openai_sse_stream<R: BufRead>(
     provider: &str,
     reader: R,
     cancel: &AtomicBool,
+    deadline: Instant,
     on_event: &mut dyn FnMut(ProviderEvent),
 ) -> Result<ProviderResponse, ProviderError> {
     let mut text = String::new();
     let mut partial_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     let mut prompt_tokens = 0usize;
     let mut completion_tokens = 0usize;
+    let mut malformed_sse = 0usize;
 
     for line_res in reader.lines() {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) {
             return Err(ProviderError::Cancelled);
+        }
+        if Instant::now() > deadline {
+            return Err(ProviderError::Http {
+                provider: provider.to_string(),
+                message: format!("request deadline exceeded ({REQUEST_DEADLINE_SECS}s)"),
+            });
         }
         let line = line_res.map_err(|e| ProviderError::Http {
             provider: provider.to_string(),
             message: e.to_string(),
         })?;
-        let Some(data_str) = line.strip_prefix("data:") else {
-            continue;
+        let data_str = match line.strip_prefix("data:") {
+            Some(v) => v,
+            None => continue,
         };
         let payload = data_str.trim();
         if payload.is_empty() {
@@ -291,8 +338,20 @@ pub fn read_openai_sse_stream<R: BufRead>(
         if payload == "[DONE]" {
             break;
         }
-        let Ok(v) = serde_json::from_str::<Value>(payload) else {
-            continue;
+        let v = match serde_json::from_str::<Value>(payload) {
+            Ok(v) => v,
+            Err(_) => {
+                malformed_sse += 1;
+                if malformed_sse >= MAX_SSE_PARSE_WARNINGS {
+                    return Err(ProviderError::Parse {
+                        provider: provider.to_string(),
+                        message: format!(
+                            "malformed SSE JSON ({malformed_sse} chunks); stream may be corrupted"
+                        ),
+                    });
+                }
+                continue;
+            }
         };
         if let Some(err_obj) = v.get("error") {
             return Err(ProviderError::Http {
@@ -346,14 +405,28 @@ pub fn read_openai_sse_stream<R: BufRead>(
         }
     }
 
-    let tool_calls = partial_calls
-        .into_values()
-        .map(|(id, name, raw_args)| ToolCall {
+    let mut tool_calls = Vec::new();
+    for (id, name, raw_args) in partial_calls.into_values() {
+        let arguments = match serde_json::from_str::<Value>(&raw_args) {
+            Ok(v) => v,
+            Err(e) => json!({
+                "_tool_arg_parse_error": e.to_string(),
+                "_raw": raw_args.chars().take(2_000).collect::<String>(),
+            }),
+        };
+        tool_calls.push(ToolCall {
             id,
             name,
-            arguments: serde_json::from_str(&raw_args).unwrap_or_else(|_| json!({})),
-        })
-        .collect();
+            arguments,
+        });
+    }
+
+    if malformed_sse > 0 && text.is_empty() && tool_calls.is_empty() {
+        return Err(ProviderError::Parse {
+            provider: provider.to_string(),
+            message: format!("malformed SSE JSON ({malformed_sse} chunks) and no usable output"),
+        });
+    }
 
     Ok(ProviderResponse {
         text,
@@ -466,7 +539,30 @@ impl LlmProvider for AnthropicProvider {
         for m in &req.messages {
             match m.role {
                 Role::System => system_parts.push(m.content.as_str()),
-                Role::User => messages.push(json!({ "role": "user", "content": m.content })),
+                Role::User => {
+                    let block = json!({ "type": "text", "text": m.content });
+                    // Merge consecutive user messages to satisfy Anthropic invariants.
+                    if let Some(last) = messages.last_mut()
+                        && last.get("role").and_then(Value::as_str) == Some("user")
+                    {
+                        if let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut) {
+                            arr.push(block);
+                        } else if let Some(text) = last.get("content").and_then(Value::as_str) {
+                            let prev = text.to_string();
+                            *last = json!({
+                                "role": "user",
+                                "content": [
+                                    { "type": "text", "text": prev },
+                                    block
+                                ]
+                            });
+                        } else {
+                            messages.push(json!({ "role": "user", "content": [block] }));
+                        }
+                    } else {
+                        messages.push(json!({ "role": "user", "content": m.content }));
+                    }
+                }
                 Role::Tool => {
                     let block = json!({
                         "type": "tool_result",
@@ -474,11 +570,24 @@ impl LlmProvider for AnthropicProvider {
                         "content": m.content,
                     });
                     // Group consecutive tool_result blocks into a single user message.
+                    // Also handle the case where the previous user message has string content.
                     if let Some(last) = messages.last_mut()
                         && last.get("role").and_then(Value::as_str) == Some("user")
-                        && let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut)
                     {
-                        arr.push(block);
+                        if let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut) {
+                            arr.push(block);
+                        } else if let Some(text) = last.get("content").and_then(Value::as_str) {
+                            let prev = text.to_string();
+                            *last = json!({
+                                "role": "user",
+                                "content": [
+                                    { "type": "text", "text": prev },
+                                    block
+                                ]
+                            });
+                        } else {
+                            last["content"] = json!([block]);
+                        }
                     } else {
                         messages.push(json!({
                             "role": "user",
@@ -499,6 +608,10 @@ impl LlmProvider for AnthropicProvider {
                             "input": tc.arguments,
                         }));
                     }
+                    // Drop empty assistant content blocks (would violate Anthropic invariants).
+                    if blocks.is_empty() {
+                        continue;
+                    }
                     messages.push(json!({ "role": "assistant", "content": blocks }));
                 }
             }
@@ -506,7 +619,7 @@ impl LlmProvider for AnthropicProvider {
 
         let mut body = json!({
             "model": self.model,
-            "max_tokens": 4096,
+            "max_tokens": DEFAULT_ANTHROPIC_MAX_TOKENS,
             "messages": messages,
             "stream": true,
         });
@@ -529,8 +642,8 @@ impl LlmProvider for AnthropicProvider {
         }
 
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(std::time::Duration::from_secs(15))
-            .timeout_read(std::time::Duration::from_secs(120))
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(STREAM_READ_TIMEOUT_SECS))
             .build();
         let mut request = agent
             .post(&self.base_url)
@@ -541,16 +654,16 @@ impl LlmProvider for AnthropicProvider {
             request = request.set(k, v);
         }
 
-        let resp = request.send_json(body).map_err(|e| ProviderError::Http {
-            provider: self.id.clone(),
-            message: e.to_string(),
-        })?;
+        let deadline = Instant::now() + Duration::from_secs(REQUEST_DEADLINE_SECS);
+        let resp = request
+            .send_json(body)
+            .map_err(|e| http_error_from_ureq(&self.id, e))?;
         let is_sse = resp
             .header("Content-Type")
             .is_some_and(|ct| ct.contains("text/event-stream"));
         if is_sse {
             let reader = BufReader::new(resp.into_reader());
-            return read_anthropic_sse_stream(&self.id, reader, cancel, on_event);
+            return read_anthropic_sse_stream(&self.id, reader, cancel, deadline, on_event);
         }
         let data: Value = resp.into_json().map_err(|e| ProviderError::Parse {
             provider: self.id.clone(),
@@ -571,26 +684,48 @@ pub fn read_anthropic_sse_stream<R: BufRead>(
     provider: &str,
     reader: R,
     cancel: &AtomicBool,
+    deadline: Instant,
     on_event: &mut dyn FnMut(ProviderEvent),
 ) -> Result<ProviderResponse, ProviderError> {
     let mut text = String::new();
     let mut partial_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     let mut prompt_tokens = 0usize;
     let mut completion_tokens = 0usize;
+    let mut malformed_sse = 0usize;
 
     for line_res in reader.lines() {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) {
             return Err(ProviderError::Cancelled);
+        }
+        if Instant::now() > deadline {
+            return Err(ProviderError::Http {
+                provider: provider.to_string(),
+                message: format!("request deadline exceeded ({REQUEST_DEADLINE_SECS}s)"),
+            });
         }
         let line = line_res.map_err(|e| ProviderError::Http {
             provider: provider.to_string(),
             message: e.to_string(),
         })?;
-        let Some(data_str) = line.strip_prefix("data:") else {
-            continue;
+        let data_str = match line.strip_prefix("data:") {
+            Some(v) => v,
+            None => continue,
         };
-        let Ok(v) = serde_json::from_str::<Value>(data_str.trim()) else {
-            continue;
+        let payload = data_str.trim();
+        let v = match serde_json::from_str::<Value>(payload) {
+            Ok(v) => v,
+            Err(_) => {
+                malformed_sse += 1;
+                if malformed_sse >= MAX_SSE_PARSE_WARNINGS {
+                    return Err(ProviderError::Parse {
+                        provider: provider.to_string(),
+                        message: format!(
+                            "malformed SSE JSON ({malformed_sse} chunks); stream may be corrupted"
+                        ),
+                    });
+                }
+                continue;
+            }
         };
         match v.get("type").and_then(Value::as_str) {
             Some("message_start") => {
@@ -667,14 +802,28 @@ pub fn read_anthropic_sse_stream<R: BufRead>(
         }
     }
 
-    let tool_calls = partial_calls
-        .into_values()
-        .map(|(id, name, raw_args)| ToolCall {
+    let mut tool_calls = Vec::new();
+    for (id, name, raw_args) in partial_calls.into_values() {
+        let arguments = match serde_json::from_str::<Value>(&raw_args) {
+            Ok(v) => v,
+            Err(e) => json!({
+                "_tool_arg_parse_error": e.to_string(),
+                "_raw": raw_args.chars().take(2_000).collect::<String>(),
+            }),
+        };
+        tool_calls.push(ToolCall {
             id,
             name,
-            arguments: serde_json::from_str(&raw_args).unwrap_or_else(|_| json!({})),
-        })
-        .collect();
+            arguments,
+        });
+    }
+
+    if malformed_sse > 0 && text.is_empty() && tool_calls.is_empty() {
+        return Err(ProviderError::Parse {
+            provider: provider.to_string(),
+            message: format!("malformed SSE JSON ({malformed_sse} chunks) and no usable output"),
+        });
+    }
 
     Ok(ProviderResponse {
         text,
@@ -744,4 +893,194 @@ pub fn parse_anthropic_response(
         prompt_tokens,
         completion_tokens,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn spawn_one_shot(status: u16, content_type: &str, body: &str) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = body.to_string();
+        let ct = content_type.to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 16384];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let resp = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            req
+        });
+        (format!("http://{addr}/v1/messages"), handle)
+    }
+
+    #[test]
+    fn non_2xx_body_is_surfaced() {
+        let (url, _h) = spawn_one_shot(429, "application/json", r#"{"error":"rate limited"}"#);
+        let p = AnthropicProvider {
+            id: "anthropic".into(),
+            base_url: url,
+            model: "m".into(),
+            api_key: Some("k".into()),
+            extra_headers: BTreeMap::new(),
+        };
+        let req = ChatRequest { messages: vec![ChatMessage::user("hi")], tools: vec![] };
+        let cancel = AtomicBool::new(false);
+        let err = p.complete(&req, &cancel, &mut |_| {}).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("429"), "{msg}");
+        assert!(msg.contains("rate limited"), "{msg}");
+    }
+
+    #[test]
+    fn anthropic_repairs_consecutive_users_and_drops_empty_assistant() {
+        // Server captures request body then returns a minimal valid response.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            // read headers+body (best effort)
+            loop {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 { break; }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    // try to read content-length
+                    let req = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(cl) = req.lines().find(|l| l.to_lowercase().starts_with("content-length:")) {
+                        let cl: usize = cl.split(':').nth(1).unwrap().trim().parse().unwrap_or(0);
+                        let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                        while buf.len() < header_end + cl {
+                            let n = stream.read(&mut tmp).unwrap_or(0);
+                            if n == 0 { break; }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                    }
+                    break;
+                }
+            }
+            let req = String::from_utf8_lossy(&buf).to_string();
+            let body = r#"{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            req
+        });
+
+        let p = AnthropicProvider {
+            id: "anthropic".into(),
+            base_url: format!("http://{addr}/v1/messages"),
+            model: "m".into(),
+            api_key: Some("k".into()),
+            extra_headers: BTreeMap::new(),
+        };
+        let req = ChatRequest {
+            messages: vec![
+                ChatMessage::system("sys"),
+                ChatMessage::user("first"),
+                ChatMessage::assistant("", vec![]), // empty assistant should be dropped
+                ChatMessage::user("second"),
+                ChatMessage::assistant("tool time".to_string(), vec![ToolCall { id:"t1".to_string(), name:"read_file".to_string(), arguments: json!({"path":"a"}) }]),
+                ChatMessage::tool_result("t1", "result"),
+                ChatMessage::user("followup"),
+            ],
+            tools: vec![],
+        };
+        let cancel = AtomicBool::new(false);
+        let _ = p.complete(&req, &cancel, &mut |_| {}).unwrap();
+        let captured = handle.join().unwrap();
+        let body_start = captured.find("\r\n\r\n").unwrap() + 4;
+        let body: Value = serde_json::from_str(&captured[body_start..]).unwrap();
+        let msgs = body["messages"].as_array().unwrap();
+        // No consecutive user messages.
+        for w in msgs.windows(2) {
+            let a = w[0]["role"].as_str().unwrap_or("");
+            let b = w[1]["role"].as_str().unwrap_or("");
+            assert!(!(a == "user" && b == "user"), "consecutive users: {msgs:?}");
+        }
+        // No empty assistant content arrays.
+        for m in msgs {
+            if m["role"].as_str() == Some("assistant") {
+                let arr = m["content"].as_array().unwrap();
+                assert!(!arr.is_empty(), "empty assistant content: {msgs:?}");
+            }
+        }
+        // tool_result is present and grouped as user message.
+        assert!(msgs.iter().any(|m| m["role"]=="user" && m["content"].as_array().map(|a| a.iter().any(|b| b["type"]=="tool_result")).unwrap_or(false)), "{msgs:?}");
+    }
+
+    #[test]
+    fn anthropic_tool_result_groups_when_prev_user_content_is_string() {
+        // Build via a mock call: a user(string) followed immediately by a tool result (synthetic edge case)
+        // should merge into one user message with array content.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 { break; }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let req = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(cl) = req.lines().find(|l| l.to_lowercase().starts_with("content-length:")) {
+                        let cl: usize = cl.split(':').nth(1).unwrap().trim().parse().unwrap_or(0);
+                        let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                        while buf.len() < header_end + cl {
+                            let n = stream.read(&mut tmp).unwrap_or(0);
+                            if n == 0 { break; }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                    }
+                    break;
+                }
+            }
+            let req = String::from_utf8_lossy(&buf).to_string();
+            let body = r#"{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}"#;
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            let _ = stream.write_all(resp.as_bytes());
+            req
+        });
+        let p = AnthropicProvider { id:"anthropic".into(), base_url: format!("http://{addr}/v1/messages"), model:"m".into(), api_key: Some("k".into()), extra_headers: BTreeMap::new() };
+        // Synthetic history: user then tool_result (no assistant tool_use in between) - edge case.
+        let req = ChatRequest { messages: vec![ChatMessage::user("hello"), ChatMessage::tool_result("t1","out")], tools: vec![] };
+        let cancel = AtomicBool::new(false);
+        let _ = p.complete(&req, &cancel, &mut |_| {}).unwrap();
+        let captured = handle.join().unwrap();
+        let body_start = captured.find("\r\n\r\n").unwrap() + 4;
+        let body: Value = serde_json::from_str(&captured[body_start..]).unwrap();
+        let msgs = body["messages"].as_array().unwrap();
+        // Should be a single user message containing both text and tool_result.
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        let arr = msgs[0]["content"].as_array().unwrap();
+        assert!(arr.iter().any(|b| b["type"]=="text"), "{msgs:?}");
+        assert!(arr.iter().any(|b| b["type"]=="tool_result"), "{msgs:?}");
+    }
+
+    #[test]
+    fn malformed_tool_args_are_marked_not_silently_empty() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"f\",\"arguments\":\"{bad\"}}]}}]}\n\n";
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let res = read_openai_sse_stream("openai", std::io::Cursor::new(sse), &cancel, deadline, &mut |_| {}).unwrap();
+        assert_eq!(res.tool_calls.len(), 1);
+        let args = &res.tool_calls[0].arguments;
+        assert!(args.get("_tool_arg_parse_error").is_some(), "{args}");
+    }
 }
