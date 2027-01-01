@@ -41,6 +41,29 @@ fn http_error_from_ureq(provider: &str, err: ureq::Error) -> ProviderError {
     }
 }
 
+/// Pre-check shared by the non-SSE (`into_json`) response paths: if the turn
+/// was cancelled, or the request deadline was exceeded while waiting for the
+/// response, fail immediately instead of issuing a blocking body read that
+/// cannot observe either condition. Cancel wins, mirroring the SSE readers'
+/// per-line checks; otherwise the deadline surfaces the same error text the
+/// SSE paths use.
+pub fn non_sse_pre_check(
+    provider: &str,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<(), ProviderError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ProviderError::Cancelled);
+    }
+    if Instant::now() > deadline {
+        return Err(ProviderError::Http {
+            provider: provider.to_string(),
+            message: format!("request deadline exceeded ({REQUEST_DEADLINE_SECS}s)"),
+        });
+    }
+    Ok(())
+}
+
 fn should_send_stream_options(provider_id: &str) -> bool {
     // Conservative: only OpenAI proper is known to support stream_options.include_usage.
     // Ollama/llama.cpp/vLLM/custom OpenAI-compatible endpoints vary.
@@ -286,15 +309,7 @@ impl LlmProvider for OpenAiCompatProvider {
             return read_openai_sse_stream(&self.id, reader, cancel, deadline, on_event);
         }
         // Honor cancel/deadline before the blocking non-SSE read as well.
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(ProviderError::Cancelled);
-        }
-        if Instant::now() > deadline {
-            return Err(ProviderError::Http {
-                provider: self.id.clone(),
-                message: format!("request deadline exceeded ({REQUEST_DEADLINE_SECS}s)"),
-            });
-        }
+        non_sse_pre_check(&self.id, cancel, deadline)?;
         let data: Value = resp.into_json().map_err(|e| ProviderError::Parse {
             provider: self.id.clone(),
             message: e.to_string(),
@@ -676,15 +691,7 @@ impl LlmProvider for AnthropicProvider {
             return read_anthropic_sse_stream(&self.id, reader, cancel, deadline, on_event);
         }
         // Honor cancel/deadline before the blocking non-SSE read as well.
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(ProviderError::Cancelled);
-        }
-        if Instant::now() > deadline {
-            return Err(ProviderError::Http {
-                provider: self.id.clone(),
-                message: format!("request deadline exceeded ({REQUEST_DEADLINE_SECS}s)"),
-            });
-        }
+        non_sse_pre_check(&self.id, cancel, deadline)?;
         let data: Value = resp.into_json().map_err(|e| ProviderError::Parse {
             provider: self.id.clone(),
             message: e.to_string(),
@@ -1102,5 +1109,72 @@ mod tests {
         assert_eq!(res.tool_calls.len(), 1);
         let args = &res.tool_calls[0].arguments;
         assert!(args.get("_tool_arg_parse_error").is_some(), "{args}");
+    }
+
+    // Regression (reviewer P1 #2): the non-SSE `into_json` path must honor
+    // cancel + deadline *before* the blocking body read. With cancel pre-set,
+    // the pre-check short-circuits with `Cancelled` and the body is never read
+    // (a stalled JSON body would otherwise surface as `Parse` up to 120s later
+    // even though the user pressed Stop).
+    #[test]
+    fn non_sse_pre_check_cancel_pre_set_short_circuits_without_body_read() {
+        let cancel = AtomicBool::new(true);
+        let deadline = Instant::now() + Duration::from_secs(REQUEST_DEADLINE_SECS);
+        let res = non_sse_pre_check("openai", &cancel, deadline);
+        assert!(
+            matches!(res, Err(ProviderError::Cancelled)),
+            "expected Cancelled, got {res:?}"
+        );
+        // Deadline not yet reached — cancel must win, no deadline error.
+    }
+
+    #[test]
+    fn non_sse_pre_check_past_deadline_returns_same_error_text_as_sse() {
+        let cancel = AtomicBool::new(false);
+        // Deadline already in the past.
+        let deadline = Instant::now() - Duration::from_millis(1);
+        let res = non_sse_pre_check("anthropic", &cancel, deadline);
+        match res {
+            Err(ProviderError::Http { provider, message }) => {
+                assert_eq!(provider, "anthropic");
+                assert!(
+                    message.contains(&format!("request deadline exceeded ({REQUEST_DEADLINE_SECS}s)")),
+                    "deadline error text must match the SSE path: {message}"
+                );
+            }
+            other => panic!("expected deadline Http error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_sse_pre_check_clean_state_passes() {
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(REQUEST_DEADLINE_SECS);
+        assert!(non_sse_pre_check("openai", &cancel, deadline).is_ok());
+    }
+
+    // End-to-end regression on the real non-SSE branch: a live HTTP server
+    // returning `Content-Type: application/json` with a valid body, while
+    // `cancel` is pre-set, must yield `Cancelled` (the pre-check short-
+    // circuits before `into_json`), proving the provider's non-SSE path
+    // actually consults the guard.
+    #[test]
+    fn anthropic_non_sse_with_pre_set_cancel_returns_cancelled() {
+        let (url, _h) = spawn_one_shot(200, "application/json",
+            r#"{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}"#);
+        let p = AnthropicProvider {
+            id: "anthropic".into(),
+            base_url: url.clone(),
+            model: "m".into(),
+            api_key: Some("k".into()),
+            extra_headers: BTreeMap::new(),
+        };
+        let req = ChatRequest { messages: vec![ChatMessage::user("hi")], tools: vec![] };
+        let cancel = AtomicBool::new(true); // pre-set: user already pressed Stop
+        let err = p.complete(&req, &cancel, &mut |_| {}).unwrap_err();
+        assert!(
+            matches!(err, ProviderError::Cancelled),
+            "expected Cancelled on non-SSE path with pre-set cancel, got {err:?} (url {url})"
+        );
     }
 }

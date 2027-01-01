@@ -228,17 +228,15 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                             for cmd in next {
                                 match cmd {
                                     synthcode_channels::HarnessCommand::SubmitPrompt { text, attachments, mode } => {
-                                        // Per-prompt mode override: apply for this turn only, then
-                                        // restore so a one-off override does not leak into later turns.
-                                        let saved_mode = harness.mode;
-                                        if let Some(m) = mode {
-                                            harness.mode = match m {
-                                                synthcode_channels::Mode::ReadOnly => PermissionMode::ReadOnly,
-                                                synthcode_channels::Mode::Ask => PermissionMode::Ask,
-                                                synthcode_channels::Mode::AutoEdit => PermissionMode::AutoEdit,
-                                                synthcode_channels::Mode::Trusted => PermissionMode::Trusted,
-                                            };
-                                        }
+                                        // Per-prompt mode override: scoped to this turn only.
+                                        // `apply_mode_override` captures the prior mode and
+                                        // applies the override (if any); `restore_mode` reverts
+                                        // it after `run_turn` returns — its only exit points are
+                                        // normal end, cancel, and provider error (none panic) —
+                                        // so a one-off override (e.g. Trusted) cannot leak into
+                                        // later turns.
+                                        let (prev_mode, override_active) =
+                                            apply_mode_override(&mut harness, mode);
                                         if !attachments.is_empty() {
                                             worker_hub.push_event(unsupported_command_event(
                                                 "submit_prompt.attachments",
@@ -286,7 +284,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                                                 false
                                             },
                                         );
-                                        harness.mode = saved_mode;
+                                        restore_mode(&mut harness, prev_mode, override_active);
                                     }
                                     synthcode_channels::HarnessCommand::CancelTurn => {
                                         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -822,16 +820,14 @@ fn spawn_harness_worker(
             while let Ok(cmd) = q_rx.recv() {
                 match cmd {
                     synthcode_channels::HarnessCommand::SubmitPrompt { text, attachments, mode } => {
-                        // Per-prompt mode override: apply for this turn only, then restore.
-                        let saved_mode = harness.mode;
-                        if let Some(m) = mode {
-                            harness.mode = match m {
-                                synthcode_channels::Mode::ReadOnly => PermissionMode::ReadOnly,
-                                synthcode_channels::Mode::Ask => PermissionMode::Ask,
-                                synthcode_channels::Mode::AutoEdit => PermissionMode::AutoEdit,
-                                synthcode_channels::Mode::Trusted => PermissionMode::Trusted,
-                            };
-                        }
+                        // Per-prompt mode override: scoped to this turn only.
+                        // `apply_mode_override` captures the prior mode and applies the
+                        // override (if any); `restore_mode` reverts it after `run_turn`
+                        // returns (its only exits are normal end, cancel, and provider
+                        // error — none panic), so a one-off override (e.g. Trusted)
+                        // cannot leak into later turns.
+                        let (prev_mode, override_active) =
+                            apply_mode_override(&mut harness, mode);
                         if !attachments.is_empty() {
                             let _ = core.event_tx.send(unsupported_command_event(
                                 "submit_prompt.attachments",
@@ -892,7 +888,7 @@ fn spawn_harness_worker(
                                 break;
                             }
                         }
-                        harness.mode = saved_mode;
+                        restore_mode(&mut harness, prev_mode, override_active);
                     }
                     synthcode_channels::HarnessCommand::CancelTurn => {
                         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1011,6 +1007,45 @@ fn spawn_harness_worker(
     Ok(())
 }
 
+/// Maps a per-prompt `SubmitPrompt` mode override onto the harness permission mode.
+fn mode_override_to_permission(m: synthcode_channels::Mode) -> PermissionMode {
+    match m {
+        synthcode_channels::Mode::ReadOnly => PermissionMode::ReadOnly,
+        synthcode_channels::Mode::Ask => PermissionMode::Ask,
+        synthcode_channels::Mode::AutoEdit => PermissionMode::AutoEdit,
+        synthcode_channels::Mode::Trusted => PermissionMode::Trusted,
+    }
+}
+
+/// Per-prompt mode override: applies the frontend's `SubmitPrompt.mode` to the
+/// harness for the duration of ONE turn only (spec §2.3: optional per-prompt
+/// override, not a persistent SetMode).
+///
+/// Captures the current `harness.mode`, applies the override when `mode` is
+/// `Some`, and returns whether an override was applied. The caller MUST
+/// call `restore_mode` with the returned `prev_mode` + `active` after the
+/// turn — on every exit path — so the override (e.g. a one-off `Trusted`)
+/// cannot leak into subsequent turns.
+fn apply_mode_override(
+    harness: &mut Harness,
+    mode: Option<synthcode_channels::Mode>,
+) -> (PermissionMode, bool) {
+    let prev = harness.mode;
+    let active = matches!(mode, Some(_));
+    if let Some(m) = mode {
+        harness.mode = mode_override_to_permission(m);
+    }
+    (prev, active)
+}
+
+/// Restores the pre-override mode captured by `apply_mode_override`. No-op
+/// when no override was active.
+fn restore_mode(harness: &mut Harness, prev: PermissionMode, active: bool) {
+    if active {
+        harness.mode = prev;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1063,5 +1098,77 @@ mod tests {
                 other => panic!("{name}: expected Error event, got {other:?}"),
             }
         }
+    }
+
+    fn test_harness(mode: PermissionMode) -> Harness {
+        // Harness::new only builds tooling/state; no provider or network needed.
+        let mut h = Harness::new(Config::default(), PathBuf::from("."), None, None)
+            .expect("harness");
+        h.mode = mode;
+        h
+    }
+
+    /// Simulates one SubmitPrompt turn: apply the override, "run" the turn
+    /// (the body is elided — `run_turn` returns on normal/cancel/error paths,
+    /// none of which panic), then restore. Returns the mode observed DURING
+    /// the turn and the mode after the turn ends.
+    fn run_one_turn_with_override(
+        h: &mut Harness,
+        mode: Option<synthcode_channels::Mode>,
+    ) -> (PermissionMode, PermissionMode) {
+        let (prev, active) = apply_mode_override(h, mode);
+        let during = h.mode;
+        restore_mode(h, prev, active);
+        (during, h.mode)
+    }
+
+    // Regression: a per-prompt `mode: Trusted` override must not leak into a
+    // subsequent prompt submitted with `mode: None` — that next prompt must
+    // run in the harness's pre-override mode, not in Trusted.
+    #[test]
+    fn submit_prompt_mode_override_does_not_leak_into_next_turn() {
+        let mut h = test_harness(PermissionMode::ReadOnly);
+        assert_eq!(h.mode, PermissionMode::ReadOnly);
+
+        // Turn 1: one-off Trusted override. During the turn the harness runs
+        // in Trusted; after the turn it must be back to the pre-override mode.
+        let (during1, after1) =
+            run_one_turn_with_override(&mut h, Some(synthcode_channels::Mode::Trusted));
+        assert_eq!(during1, PermissionMode::Trusted);
+        assert_eq!(after1, PermissionMode::ReadOnly, "override leaked past the turn");
+
+        // Turn 2: a prompt with no override must run in the pre-override
+        // ReadOnly, NOT in the leaked Trusted.
+        let (during2, after2) = run_one_turn_with_override(&mut h, None);
+        assert_eq!(during2, PermissionMode::ReadOnly, "None-mode turn ran in the leaked Trusted");
+        assert_eq!(after2, PermissionMode::ReadOnly);
+    }
+
+    // Regression: when no override is given, the harness mode is never
+    // touched (capture/restore is a no-op) — a plain prompt cannot change
+    // mode by accident.
+    #[test]
+    fn submit_prompt_without_override_never_changes_mode() {
+        let mut h = test_harness(PermissionMode::AutoEdit);
+        let (during, after) = run_one_turn_with_override(&mut h, None);
+        assert_eq!(during, PermissionMode::AutoEdit);
+        assert_eq!(after, PermissionMode::AutoEdit);
+    }
+
+    // Regression: a SetMode after a per-prompt override wins — the override
+    // must not resurrect the pre-override mode on a later turn.
+    #[test]
+    fn submit_prompt_override_does_not_resurrect_after_set_mode() {
+        let mut h = test_harness(PermissionMode::ReadOnly);
+        // One-off Trusted override, then restore.
+        let (_, after) =
+            run_one_turn_with_override(&mut h, Some(synthcode_channels::Mode::Trusted));
+        assert_eq!(after, PermissionMode::ReadOnly);
+        // Operator explicitly switches to AutoEdit (SetMode arm).
+        h.mode = PermissionMode::AutoEdit;
+        // Next turn with no override: must stay in the explicit SetMode value.
+        let (during, after2) = run_one_turn_with_override(&mut h, None);
+        assert_eq!(during, PermissionMode::AutoEdit);
+        assert_eq!(after2, PermissionMode::AutoEdit);
     }
 }

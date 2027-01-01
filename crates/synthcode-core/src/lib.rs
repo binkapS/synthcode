@@ -106,17 +106,36 @@ pub fn compact_chat_messages(messages: &mut Vec<ChatMessage>, max_chars: usize) 
         if matches!(messages[i].role, provider::Role::Assistant) && !messages[i].tool_calls.is_empty() {
             let start = i;
             i += 1;
-            while i < messages.len() && matches!(messages[i].role, provider::Role::Tool) {
-                i += 1;
+            // The group spans this assistant message and its tool-result run.
+            // `run_turn` appends all results of one response contiguously, but a
+            // foreign message interleaved *inside* that run (e.g. a `User` note
+            // between two `Role::Tool` results of the same assistant response)
+            // must be swallowed into the group — not left to form its own — or
+            // a later drop of the group would orphan the tail tool results from
+            // their assistant tool_call.
+            //
+            // Rule: a non-tool message is swallowed ONLY IF at least one more
+            // `Role::Tool` message follows it (i.e. the run demonstrably
+            // continues past it). A non-tool message at the true end of the
+            // run (no tool results after it) starts the next conversation step
+            // and becomes its own group.
+            while i < messages.len() {
+                if matches!(messages[i].role, provider::Role::Tool) {
+                    i += 1;
+                } else {
+                    // Non-tool inside the run: peek ahead for a following tool
+                    // result. If there is one, this message is interleaved
+                    // inside the run — swallow it and continue. If not, the
+                    // run is over — stop; this message forms the next group.
+                    let has_following_tool = (i + 1..messages.len())
+                        .any(|j| matches!(messages[j].role, provider::Role::Tool));
+                    if has_following_tool {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
             }
-            // Safety invariant: tool_results are appended contiguously after their
-            // assistant tool_use message. A Role::User inside a tool-result run would
-            // orphan the tail tool result after a group drop.
-            debug_assert!(
-                i.saturating_sub(start) > 1
-                    || messages[start].tool_calls.is_empty(),
-                "tool-result run must be contiguous after its assistant tool_use"
-            );
             groups.push((start, i));
             continue;
         }
