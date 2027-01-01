@@ -8,10 +8,9 @@ license.workspace = true
 default = []
 # Enable native pure-Rust Phonon TTS inference (`gradium-ai/xn-ptts`).
 phonon-native = ["dep:ptts"]
-# Placeholder feature for Moonshine ONNX Runtime STT (`moonshine-rs` / `ort`).
-voice-stt = []
+# Enable Moonshine ONNX Runtime STT (`moonshine-rs`).
+voice-stt = ["dep:moonshine-rs"]
 cpal = ["dep:cpal"]
-ort = ["dep:ort"]
 moonshine-rs = ["dep:moonshine-rs"]
 
 [dependencies]
@@ -23,5 +22,4 @@ sha2 = "0.10.9"
 ureq = { workspace = true }
 ptts = { version = "0.4.2", features = ["hf"], optional = true }
 cpal = { version = "0.18.2", optional = true }
-ort = { version = "2.0.0-rc.15", optional = true }
 moonshine-rs = { version = "0.2.9", optional = true }

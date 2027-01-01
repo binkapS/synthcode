@@ -283,12 +283,24 @@ impl Config {
                 cfg.merge_file(&ws_path)?;
             } else {
                 // Untrusted repo config may not silently raise permissions, redirect API keys,
-                // or register arbitrary MCP commands. Allow only safe non-privilege fields.
-                let mut safe_overlay = cfg.clone();
-                safe_overlay.merge_file(&ws_path)?;
-                cfg.safety.max_file_read_bytes = safe_overlay.safety.max_file_read_bytes;
-                cfg.safety.max_command_output_bytes = safe_overlay.safety.max_command_output_bytes;
-                cfg.voice.verbosity = safe_overlay.voice.verbosity;
+                // register MCP commands, or weaken safety caps above defaults / below 1.
+                if let Ok(mut safe_overlay) = toml::Value::try_from(cfg.clone())
+                    && let Ok(raw) = fs::read_to_string(&ws_path)
+                    && let Ok(partial) = toml::from_str::<toml::Value>(&raw)
+                {
+                    merge_toml(&mut safe_overlay, partial);
+                    if let Ok(parsed) = safe_overlay.try_into::<Config>() {
+                        cfg.safety.max_file_read_bytes = parsed
+                            .safety
+                            .max_file_read_bytes
+                            .clamp(1024, cfg.safety.max_file_read_bytes);
+                        cfg.safety.max_command_output_bytes = parsed
+                            .safety
+                            .max_command_output_bytes
+                            .clamp(1024, cfg.safety.max_command_output_bytes);
+                        cfg.voice.verbosity = parsed.voice.verbosity;
+                    }
+                }
             }
         }
 

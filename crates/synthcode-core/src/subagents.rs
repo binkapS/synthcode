@@ -72,7 +72,8 @@ impl SubagentManager {
         self.done_tx.clone()
     }
 
-    /// Drains finished subagent reports, marks them `Completed`, and removes any opt-in worktree.
+    /// Drains finished subagent reports, marks them `Completed`, and cleans up clean worktrees.
+    /// Never force-deletes a worktree with uncommitted edits.
     pub fn poll_completions(&mut self, repo_root: &std::path::Path) -> Vec<SubagentRecord> {
         let mut finished = Vec::new();
         while let Ok((id, summary, touched)) = self.done_rx.try_recv() {
@@ -82,14 +83,25 @@ impl SubagentManager {
                     rec.status = SubagentStatus::Completed;
                     rec.summary = summary;
                     rec.touched_files = touched;
-                    if let Some(wt) = rec.worktree_path.take() {
-                        let _ = remove_git_worktree(repo_root, &wt);
+                    if let Some(wt) = rec.worktree_path.clone()
+                        && is_worktree_clean(&wt)
+                        && remove_git_worktree(repo_root, &wt).is_ok()
+                    {
+                        rec.worktree_path = None;
                     }
                     finished.push(rec.clone());
                 }
             }
         }
         finished
+    }
+
+    pub fn mark_failed(&mut self, id: &str, reason: String) {
+        self.inboxes.remove(id);
+        if let Some(rec) = self.records.get_mut(id) {
+            rec.status = SubagentStatus::Failed;
+            rec.summary = reason;
+        }
     }
 
     pub fn attach_inbox(&mut self, id: &str, tx: std::sync::mpsc::Sender<String>) {
@@ -180,8 +192,11 @@ impl SubagentManager {
             .ok_or_else(|| SubagentError::NotFound(id.to_string()))?;
         rec.status = SubagentStatus::Stopped;
         rec.summary = "stopped by request".to_string();
-        if let Some(wt) = rec.worktree_path.take() {
-            let _ = remove_git_worktree(repo_root, &wt);
+        if let Some(wt) = rec.worktree_path.clone()
+            && is_worktree_clean(&wt)
+            && remove_git_worktree(repo_root, &wt).is_ok()
+        {
+            rec.worktree_path = None;
         }
         Ok(rec.clone())
     }
@@ -206,4 +221,15 @@ impl SubagentManager {
     pub fn get(&self, id: &str) -> Option<&SubagentRecord> {
         self.records.get(id)
     }
+}
+
+fn is_worktree_clean(worktree_dir: &std::path::Path) -> bool {
+    let Ok(out) = std::process::Command::new("git")
+        .current_dir(worktree_dir)
+        .args(["status", "--porcelain"])
+        .output()
+    else {
+        return false;
+    };
+    out.status.success() && out.stdout.is_empty()
 }

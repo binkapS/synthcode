@@ -56,12 +56,10 @@ pub fn normalize_for_speech(input: &str, verbosity: VoiceVerbosity) -> String {
             continue;
         }
 
-        // Collapse unified diff header / hunk / raw patch lines.
+        // Collapse unified diff header / hunk lines (without dropping markdown `- ` bullets).
         if trimmed.starts_with("@@")
             || trimmed.starts_with("+++ ")
             || trimmed.starts_with("--- ")
-            || (raw_line.starts_with('+') && !raw_line.starts_with("++"))
-            || (raw_line.starts_with('-') && !raw_line.starts_with("--"))
         {
             continue;
         }

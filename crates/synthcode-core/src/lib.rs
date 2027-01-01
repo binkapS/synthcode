@@ -176,10 +176,24 @@ impl Harness {
                 on_event(HarnessEvent::TokenDelta { turn_id, text });
             }) {
                 Ok(r) => r,
+                Err(provider::ProviderError::Cancelled) => {
+                    on_event(HarnessEvent::Error {
+                        code: "cancelled".to_string(),
+                        message: "turn cancelled".to_string(),
+                        recoverable: true,
+                    });
+                    stats.duration_ms = started.elapsed().as_millis() as u64;
+                    on_event(HarnessEvent::TurnFinished {
+                        turn_id,
+                        summary: "cancelled".to_string(),
+                        stats: stats.clone(),
+                    });
+                    return stats;
+                }
                 Err(e) => {
                     on_event(HarnessEvent::Error {
                         code: "provider_error".to_string(),
-                        message: e.to_string(),
+                        message: redact_secrets(&e.to_string()),
                         recoverable: true,
                     });
                     break;
@@ -196,6 +210,15 @@ impl Harness {
                 .push(ChatMessage::assistant(resp.text.clone(), resp.tool_calls.clone()));
 
             if resp.tool_calls.is_empty() {
+                for done in self.subagents.poll_completions(&self.workspace_root) {
+                    on_event(HarnessEvent::SubagentEvent {
+                        subagent_id: done.id,
+                        role: done.role,
+                        status: "completed".to_string(),
+                        summary: done.summary,
+                        touched_files: done.touched_files,
+                    });
+                }
                 stats.duration_ms = started.elapsed().as_millis() as u64;
                 on_event(HarnessEvent::TurnFinished {
                     turn_id,
@@ -210,7 +233,7 @@ impl Harness {
                     break;
                 }
                 stats.tool_calls += 1;
-                let summary = format!("{}({})", tc.name, tc.arguments);
+                let summary = redact_secrets(&format!("{}({})", tc.name, tc.arguments));
                 on_event(HarnessEvent::ToolRequested {
                     call_id: tc.id.clone(),
                     tool: tc.name.clone(),
@@ -218,7 +241,8 @@ impl Harness {
                     diff_preview: None,
                 });
 
-                let result_text = self.dispatch_tool(&tc.id, &tc.name, &tc.arguments, on_event, approve);
+                let result_text =
+                    self.dispatch_tool(&tc.id, &tc.name, &tc.arguments, cancel, on_event, approve);
                 self.messages
                     .push(ChatMessage::tool_result(tc.id, result_text));
             }
@@ -238,10 +262,11 @@ impl Harness {
         call_id: &str,
         name: &str,
         args: &Value,
+        cancel: &AtomicBool,
         on_event: &mut dyn FnMut(HarnessEvent),
         approve: &mut dyn FnMut(&str, &str, &str) -> bool,
     ) -> String {
-        // Surface any completed subagents and clean up their worktrees.
+        // Surface any completed subagents and clean up clean worktrees.
         for done in self.subagents.poll_completions(&self.workspace_root) {
             on_event(HarnessEvent::SubagentEvent {
                 subagent_id: done.id,
@@ -252,16 +277,32 @@ impl Harness {
             });
         }
 
-        // Subagent management tools
+        // Subagent management tools (emit ToolCompleted for every call)
         match name {
-            "spawn_subagent" => return self.handle_spawn_subagent(args, on_event),
+            "spawn_subagent" => {
+                let text = self.handle_spawn_subagent(args, on_event);
+                on_event(HarnessEvent::ToolCompleted {
+                    call_id: call_id.to_string(),
+                    ok: !text.starts_with("error:"),
+                    output_summary: text.chars().take(200).collect(),
+                    changed_files: Vec::new(),
+                });
+                return text;
+            }
             "list_subagents" => {
                 let list = self.subagents.list();
-                return serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into());
+                let text = serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into());
+                on_event(HarnessEvent::ToolCompleted {
+                    call_id: call_id.to_string(),
+                    ok: true,
+                    output_summary: format!("{} subagent(s)", list.len()),
+                    changed_files: Vec::new(),
+                });
+                return text;
             }
             "stop_subagent" => {
                 let id = args.get("subagent_id").and_then(Value::as_str).unwrap_or("");
-                return match self.subagents.stop(&self.workspace_root, id) {
+                let (ok, text) = match self.subagents.stop(&self.workspace_root, id) {
                     Ok(rec) => {
                         on_event(HarnessEvent::SubagentEvent {
                             subagent_id: rec.id.clone(),
@@ -270,10 +311,17 @@ impl Harness {
                             summary: rec.summary.clone(),
                             touched_files: rec.touched_files,
                         });
-                        rec.summary
+                        (true, rec.summary)
                     }
-                    Err(e) => format!("error: {e}"),
+                    Err(e) => (false, format!("error: {e}")),
                 };
+                on_event(HarnessEvent::ToolCompleted {
+                    call_id: call_id.to_string(),
+                    ok,
+                    output_summary: text.chars().take(200).collect(),
+                    changed_files: Vec::new(),
+                });
+                return text;
             }
             "send_to_subagent" => {
                 let id = args.get("subagent_id").and_then(Value::as_str).unwrap_or("");
@@ -282,19 +330,78 @@ impl Harness {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                return match self.subagents.send_follow_up(id, message) {
-                    Ok(()) => json!({
-                        "subagent_id": id,
-                        "status": "delivered"
-                    })
-                    .to_string(),
-                    Err(e) => format!("error: {e}"),
+                let (ok, text) = match self.subagents.send_follow_up(id, message) {
+                    Ok(()) => (
+                        true,
+                        json!({ "subagent_id": id, "status": "delivered" }).to_string(),
+                    ),
+                    Err(e) => (false, format!("error: {e}")),
                 };
+                on_event(HarnessEvent::ToolCompleted {
+                    call_id: call_id.to_string(),
+                    ok,
+                    output_summary: text.chars().take(200).collect(),
+                    changed_files: Vec::new(),
+                });
+                return text;
             }
             _ => {}
         }
 
-        // Dispatch MCP tools if enabled
+        let is_mcp = name.starts_with("mcp__");
+        // Permission check for mutating and MCP tools
+        if is_mutating_tool(name) || is_mcp {
+            match self.mode {
+                PermissionMode::ReadOnly => {
+                    on_event(HarnessEvent::ToolCompleted {
+                        call_id: call_id.to_string(),
+                        ok: false,
+                        output_summary: "blocked in read-only mode".to_string(),
+                        changed_files: Vec::new(),
+                    });
+                    return "error: tool blocked in read-only mode".to_string();
+                }
+                PermissionMode::Ask => {
+                    let preview = redact_secrets(&args.to_string());
+                    on_event(HarnessEvent::ApprovalRequired {
+                        call_id: call_id.to_string(),
+                        reason: format!("tool '{name}' requires approval"),
+                        preview: preview.clone(),
+                    });
+                    if !approve(call_id, name, &preview) {
+                        on_event(HarnessEvent::ToolCompleted {
+                            call_id: call_id.to_string(),
+                            ok: false,
+                            output_summary: "denied by user".to_string(),
+                            changed_files: Vec::new(),
+                        });
+                        return "error: denied by user".to_string();
+                    }
+                }
+                PermissionMode::AutoEdit => {
+                    if name == "run_command" || is_mcp {
+                        let preview = redact_secrets(&args.to_string());
+                        on_event(HarnessEvent::ApprovalRequired {
+                            call_id: call_id.to_string(),
+                            reason: format!("'{name}' requires approval in auto-edit mode"),
+                            preview: preview.clone(),
+                        });
+                        if !approve(call_id, name, &preview) {
+                            on_event(HarnessEvent::ToolCompleted {
+                                call_id: call_id.to_string(),
+                                ok: false,
+                                output_summary: "denied by user".to_string(),
+                                changed_files: Vec::new(),
+                            });
+                            return "error: denied by user".to_string();
+                        }
+                    }
+                }
+                PermissionMode::Trusted => {}
+            }
+        }
+
+        // Dispatch MCP tools after permission checks, honoring `isError` and bounding output.
         #[cfg(feature = "mcp")]
         if let Some((srv_name, orig_name, _)) = self
             .mcp_tools
@@ -305,10 +412,34 @@ impl Harness {
             if let Some((_, client)) = self.mcp_clients.iter_mut().find(|(n, _)| *n == srv_name) {
                 return match client.call_tool(&orig_name, args.clone()) {
                     Ok(val) => {
-                        let text = redact_secrets(&val.to_string());
+                        let is_err = val
+                            .get("isError")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let extracted = val
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|c| c.get("text").and_then(Value::as_str))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| val.to_string());
+                        let mut text = redact_secrets(&extracted);
+                        let cap = self.config.safety.max_command_output_bytes;
+                        if text.len() > cap {
+                            let mut end = cap;
+                            while end > 0 && !text.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            text.truncate(end);
+                            text.push_str("\n... [truncated]");
+                        }
                         on_event(HarnessEvent::ToolCompleted {
                             call_id: call_id.to_string(),
-                            ok: true,
+                            ok: !is_err,
                             output_summary: text.chars().take(200).collect(),
                             changed_files: Vec::new(),
                         });
@@ -328,62 +459,8 @@ impl Harness {
             }
         }
 
-        // Permission check for mutating tools
-        if is_mutating_tool(name) {
-            match self.mode {
-                PermissionMode::ReadOnly => {
-                    on_event(HarnessEvent::ToolCompleted {
-                        call_id: call_id.to_string(),
-                        ok: false,
-                        output_summary: "blocked in read-only mode".to_string(),
-                        changed_files: Vec::new(),
-                    });
-                    return "error: tool blocked in read-only mode".to_string();
-                }
-                PermissionMode::Ask => {
-                    let preview = args.to_string();
-                    on_event(HarnessEvent::ApprovalRequired {
-                        call_id: call_id.to_string(),
-                        reason: format!("tool '{name}' mutates workspace"),
-                        preview: preview.clone(),
-                    });
-                    if !approve(call_id, name, &preview) {
-                        on_event(HarnessEvent::ToolCompleted {
-                            call_id: call_id.to_string(),
-                            ok: false,
-                            output_summary: "denied by user".to_string(),
-                            changed_files: Vec::new(),
-                        });
-                        return "error: denied by user".to_string();
-                    }
-                }
-                PermissionMode::AutoEdit => {
-                    // Auto-allow file edits, but prompt for arbitrary shell commands.
-                    if name == "run_command" {
-                        let preview = args.to_string();
-                        on_event(HarnessEvent::ApprovalRequired {
-                            call_id: call_id.to_string(),
-                            reason: "shell command requires approval in auto-edit mode".to_string(),
-                            preview: preview.clone(),
-                        });
-                        if !approve(call_id, name, &preview) {
-                            on_event(HarnessEvent::ToolCompleted {
-                                call_id: call_id.to_string(),
-                                ok: false,
-                                output_summary: "denied by user".to_string(),
-                                changed_files: Vec::new(),
-                            });
-                            return "error: denied by user".to_string();
-                        }
-                    }
-                }
-                PermissionMode::Trusted => {}
-            }
-        }
-
         let tool_result = if name == "run_command" {
-            let cancel = AtomicBool::new(false);
-            run_command_with_cancel(&self.tool_ctx, args, &cancel)
+            run_command_with_cancel(&self.tool_ctx, args, cancel)
         } else {
             execute_tool(&mut self.tool_ctx, name, args)
         };
@@ -471,10 +548,11 @@ impl Harness {
                 let shared_locks = self.tool_ctx.locks.clone();
                 let done_tx = self.subagents.completion_sender();
 
-                let _ = std::thread::Builder::new()
+                let spawn_res = std::thread::Builder::new()
                     .name(format!("synthcode-{child_id}"))
                     .spawn(move || {
                         let mut final_summary = String::new();
+                        let mut touched: Vec<String> = Vec::new();
                         if let Ok(mut child) = Harness::new(
                             child_cfg,
                             child_ws,
@@ -488,14 +566,19 @@ impl Harness {
                                 &child_prompt,
                                 &cancel,
                                 8,
-                                &mut |evt| {
-                                    if let HarnessEvent::TurnFinished { summary, .. } = evt {
+                                &mut |evt| match evt {
+                                    HarnessEvent::TurnFinished { summary, .. } => {
                                         final_summary = summary;
                                     }
+                                    HarnessEvent::ToolCompleted { changed_files, .. } => {
+                                        touched.extend(changed_files);
+                                    }
+                                    _ => {}
                                 },
                                 &mut |_, _, _| false,
                             );
-                            while let Ok(follow_up) = inbox_rx.recv() {
+                            // Drain any already-queued follow-ups without deadlocking on open sender.
+                            while let Ok(follow_up) = inbox_rx.try_recv() {
                                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                                     break;
                                 }
@@ -503,21 +586,31 @@ impl Harness {
                                     &follow_up,
                                     &cancel,
                                     8,
-                                    &mut |evt| {
-                                        if let HarnessEvent::TurnFinished { summary, .. } = evt {
+                                    &mut |evt| match evt {
+                                        HarnessEvent::TurnFinished { summary, .. } => {
                                             final_summary = summary;
                                         }
+                                        HarnessEvent::ToolCompleted { changed_files, .. } => {
+                                            touched.extend(changed_files);
+                                        }
+                                        _ => {}
                                     },
                                     &mut |_, _, _| false,
                                 );
                             }
                             shared_locks.release_owner(&child_id);
+                        } else {
+                            final_summary = "error: failed to initialize child harness".to_string();
                         }
                         if final_summary.is_empty() {
                             final_summary = "finished".to_string();
                         }
-                        let _ = done_tx.send((child_id, final_summary, Vec::new()));
+                        let _ = done_tx.send((child_id, final_summary, touched));
                     });
+                if let Err(e) = spawn_res {
+                    self.subagents.mark_failed(&rec.id, format!("thread spawn failed: {e}"));
+                    return format!("error: failed to spawn subagent thread: {e}");
+                }
 
                 on_event(HarnessEvent::SubagentEvent {
                     subagent_id: rec.id.clone(),

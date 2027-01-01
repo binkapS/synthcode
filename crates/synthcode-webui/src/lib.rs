@@ -247,6 +247,8 @@ impl EventHub {
             while guard.audio_pcm.len() > 24_000 * 5 {
                 guard.audio_pcm.pop_front();
             }
+            // Do not duplicate large raw PCM arrays into the JSON SSE stream.
+            return;
         }
         guard.events.push_back(event);
         while guard.events.len() > 256 {
@@ -348,6 +350,19 @@ fn generate_session_token() -> String {
         .unwrap_or_default()
         .as_nanos();
     format!("sc-{nanos:x}-{:x}", std::process::id())
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let Some(rest) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if authority.starts_with('[') {
+        authority.split(']').next().map(|h| format!("{h}]")).unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or("").to_string()
+    };
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
 }
 
 fn list_workspace_files() -> Vec<String> {
@@ -484,12 +499,7 @@ pub fn serve_blocking(
                     .headers()
                     .iter()
                     .find(|h| h.field.equiv("Origin"))
-                    .is_none_or(|h| {
-                        let o = h.value.as_str();
-                        o.starts_with("http://127.0.0.1")
-                            || o.starts_with("http://localhost")
-                            || o.starts_with("http://[::1]")
-                    });
+                    .is_none_or(|h| is_loopback_origin(h.value.as_str()));
                 if !origin_ok {
                     let _ = req.respond(
                         tiny_http::Response::from_string(r#"{"ok":false,"error":"origin rejected"}"#)
@@ -510,7 +520,7 @@ pub fn serve_blocking(
                     continue;
                 }
                 let mut body = String::new();
-                let _ = req.as_reader().read_to_string(&mut body);
+                let _ = req.as_reader().take(256 * 1024).read_to_string(&mut body);
                 match serde_json::from_str::<HarnessCommand>(&body) {
                     Ok(cmd) => {
                         if matches!(cmd, HarnessCommand::CancelTurn | HarnessCommand::StopSpeech) {
@@ -566,7 +576,11 @@ mod tests {
         });
         let sse = hub.drain_sse();
         assert!(sse.contains("token_delta"));
-        assert!(sse.contains("audio_chunk"));
+        assert!(!sse.contains("audio_chunk"));
         assert_eq!(hub.drain_pcm_le_bytes().len(), 4);
+        assert!(is_loopback_origin("http://127.0.0.1:7878"));
+        assert!(is_loopback_origin("http://localhost:7878"));
+        assert!(!is_loopback_origin("http://localhost.evil.com"));
+        assert!(!is_loopback_origin("http://127.0.0.1.evil.com"));
     }
 }

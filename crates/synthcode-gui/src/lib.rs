@@ -87,7 +87,9 @@ impl GuiWorkbenchState {
     pub fn apply_event(&mut self, event: &HarnessEvent) {
         match event {
             HarnessEvent::TokenDelta { text, .. } => {
-                if let Some(last) = self.timeline.last_mut() {
+                if let Some(last) = self.timeline.last_mut()
+                    && !last.starts_with('[')
+                {
                     last.push_str(text);
                 } else {
                     self.timeline.push(text.clone());

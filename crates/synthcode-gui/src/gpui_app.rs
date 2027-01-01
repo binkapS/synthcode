@@ -134,12 +134,14 @@ impl Render for WorkbenchView {
                             .px_2()
                             .child(Label::new("[Cycle Mode]"))
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.state.mode = match view.state.mode {
-                                    PermissionMode::ReadOnly => PermissionMode::Ask,
-                                    PermissionMode::Ask => PermissionMode::AutoEdit,
-                                    PermissionMode::AutoEdit => PermissionMode::Trusted,
-                                    PermissionMode::Trusted => PermissionMode::ReadOnly,
+                                let (new_mode, proto_mode) = match view.state.mode {
+                                    PermissionMode::ReadOnly => (PermissionMode::Ask, synthcode_channels::Mode::Ask),
+                                    PermissionMode::Ask => (PermissionMode::AutoEdit, synthcode_channels::Mode::AutoEdit),
+                                    PermissionMode::AutoEdit => (PermissionMode::Trusted, synthcode_channels::Mode::Trusted),
+                                    PermissionMode::Trusted => (PermissionMode::ReadOnly, synthcode_channels::Mode::ReadOnly),
                                 };
+                                view.state.mode = new_mode;
+                                view.send(HarnessCommand::SetMode { mode: proto_mode });
                                 cx.notify();
                             })),
                     )

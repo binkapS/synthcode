@@ -55,6 +55,53 @@ pub fn parse_unified_patch(patch: &str) -> Result<Vec<FilePatch>, PatchError> {
     };
 
     for raw in patch.lines() {
+        // When inside a hunk, only `@@ ` starts a new hunk; lines starting with `---` or `+++`
+        // can legitimately be removed/added file contents (e.g. YAML `---` or Markdown).
+        if let Some(h) = &mut current_hunk {
+            if raw.starts_with("@@ ") {
+                flush_hunk(&mut current_hunks, &mut current_hunk);
+                let old_start = parse_old_start(raw)?;
+                current_hunk = Some(Hunk {
+                    old_start,
+                    lines: Vec::new(),
+                });
+                continue;
+            }
+            if let Some(s) = raw.strip_prefix(' ') {
+                h.lines.push(HunkLine::Context(s.to_string()));
+                continue;
+            }
+            if let Some(s) = raw.strip_prefix('-') {
+                // Check if this is actually the next file's `--- a/...` header.
+                if raw.starts_with("--- a/") || raw.starts_with("--- /dev/null") {
+                    flush_file(&mut files, &mut current_path, &mut current_hunks, &mut current_hunk);
+                    continue;
+                }
+                h.lines.push(HunkLine::Remove(s.to_string()));
+                continue;
+            }
+            if let Some(s) = raw.strip_prefix('+') {
+                if raw.starts_with("+++ b/") || raw.starts_with("+++ /dev/null") {
+                    flush_file(&mut files, &mut current_path, &mut current_hunks, &mut current_hunk);
+                    let p = raw
+                        .trim_start_matches("+++ ")
+                        .trim()
+                        .strip_prefix("b/")
+                        .unwrap_or_else(|| raw.trim_start_matches("+++ ").trim())
+                        .to_string();
+                    current_path = Some(p);
+                    continue;
+                }
+                h.lines.push(HunkLine::Add(s.to_string()));
+                continue;
+            }
+            // Ignore "\ No newline at end of file" markers or blank lines outside prefixes.
+            if raw.starts_with("\\ ") {
+                continue;
+            }
+            continue;
+        }
+
         if raw.starts_with("--- ") {
             continue;
         }
@@ -75,16 +122,6 @@ pub fn parse_unified_patch(patch: &str) -> Result<Vec<FilePatch>, PatchError> {
                 old_start,
                 lines: Vec::new(),
             });
-            continue;
-        }
-        if let Some(h) = &mut current_hunk {
-            if let Some(s) = raw.strip_prefix(' ') {
-                h.lines.push(HunkLine::Context(s.to_string()));
-            } else if let Some(s) = raw.strip_prefix('-') {
-                h.lines.push(HunkLine::Remove(s.to_string()));
-            } else if let Some(s) = raw.strip_prefix('+') {
-                h.lines.push(HunkLine::Add(s.to_string()));
-            }
         }
     }
 

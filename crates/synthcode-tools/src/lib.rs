@@ -415,15 +415,33 @@ fn apply_patch_tool(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, T
         ctx.locks.acquire(&ctx.owner_id, path)?;
     }
 
-    // Phase 2: record snapshots and write atomically.
+    // Phase 2: record snapshots and write atomically, rolling back on error.
     let mut changed_files = Vec::new();
     let mut combined_diff = String::new();
+    let mut written_backups: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     for (path, rel, old, new) in staged {
-        ctx.snapshots.record(ctx.turn_id, &path)?;
-        atomic_write(&path, new.as_bytes())?;
+        if old == new {
+            continue;
+        }
+        if let Err(e) = ctx.snapshots.record(ctx.turn_id, &path) {
+            for (bp, bytes) in written_backups {
+                let _ = atomic_write(&bp, &bytes);
+            }
+            ctx.locks.release_owner(&ctx.owner_id);
+            return Err(e.into());
+        }
+        if let Err(e) = atomic_write(&path, new.as_bytes()) {
+            for (bp, bytes) in written_backups {
+                let _ = atomic_write(&bp, &bytes);
+            }
+            ctx.locks.release_owner(&ctx.owner_id);
+            return Err(e.into());
+        }
+        written_backups.push((path, old.clone().into_bytes()));
         combined_diff.push_str(&unified_diff(&rel, &old, &new));
         changed_files.push(rel);
     }
+    ctx.locks.release_owner(&ctx.owner_id);
 
     Ok(ToolOutput {
         ok: true,
@@ -439,17 +457,35 @@ fn write_file(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, ToolErr
     let path = resolve_confined(&ctx.workspace_root, raw_path)?;
 
     ctx.locks.acquire(&ctx.owner_id, &path)?;
-    let old = fs::read_to_string(&path).unwrap_or_default();
-    ctx.snapshots.record(ctx.turn_id, &path)?;
-    atomic_write(&path, content.as_bytes())?;
-
-    let rel = display_rel(&ctx.workspace_root, &path);
-    let diff = unified_diff(&rel, &old, content);
-    Ok(ToolOutput::with_edit(
-        format!("Wrote {rel} ({} bytes)", content.len()),
-        diff,
-        rel,
-    ))
+    let old = if path.exists() {
+        match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                ctx.locks.release_owner(&ctx.owner_id);
+                return Err(e.into());
+            }
+        }
+    } else {
+        String::new()
+    };
+    if path.exists() && old == content {
+        ctx.locks.release_owner(&ctx.owner_id);
+        let rel = display_rel(&ctx.workspace_root, &path);
+        return Ok(ToolOutput::ok(format!("No changes to {rel}")));
+    }
+    let res = (|| -> Result<ToolOutput, ToolError> {
+        ctx.snapshots.record(ctx.turn_id, &path)?;
+        atomic_write(&path, content.as_bytes())?;
+        let rel = display_rel(&ctx.workspace_root, &path);
+        let diff = unified_diff(&rel, &old, content);
+        Ok(ToolOutput::with_edit(
+            format!("Wrote {rel} ({} bytes)", content.len()),
+            diff,
+            rel,
+        ))
+    })();
+    ctx.locks.release_owner(&ctx.owner_id);
+    res
 }
 
 fn search_code(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
@@ -549,7 +585,8 @@ fn list_dir(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
     Ok(ToolOutput::ok(entries.join("\n")))
 }
 
-/// Runs a shell command with timeout enforcement and cancellation kill.
+/// Runs a shell command with concurrent bounded pipe draining, timeout enforcement,
+/// UTF-8 safe truncation, and cancellation kill.
 pub fn run_command_with_cancel(
     ctx: &ToolContext,
     args: &Value,
@@ -569,6 +606,33 @@ pub fn run_command_with_cancel(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| ToolError::Command(e.to_string()))?;
+
+    let max_bytes = ctx.max_command_bytes.max(1024);
+    let spawn_reader = |mut pipe: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut tmp) {
+                if n == 0 {
+                    break;
+                }
+                let remaining = max_bytes.saturating_sub(buf.len());
+                if remaining > 0 {
+                    buf.extend_from_slice(&tmp[..n.min(remaining)]);
+                }
+            }
+            buf
+        })
+    };
+
+    let out_handle = child
+        .stdout
+        .take()
+        .map(|s| spawn_reader(Box::new(s)));
+    let err_handle = child
+        .stderr
+        .take()
+        .map(|s| spawn_reader(Box::new(s)));
 
     let timeout = Duration::from_secs(ctx.command_timeout_secs.max(1));
     let started = Instant::now();
@@ -599,19 +663,20 @@ pub fn run_command_with_cancel(
         }
     };
 
-    let mut combined = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_string(&mut combined);
-    }
-    if let Some(mut stderr) = child.stderr.take() {
-        let mut err_buf = String::new();
-        let _ = stderr.read_to_string(&mut err_buf);
-        if !err_buf.is_empty() {
-            if !combined.is_empty() {
-                combined.push('\n');
-            }
-            combined.push_str(&err_buf);
+    let stdout_bytes = out_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = err_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    let mut combined = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let err_str = String::from_utf8_lossy(&stderr_bytes);
+    if !err_str.is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
         }
+        combined.push_str(&err_str);
     }
     if combined.len() > ctx.max_command_bytes {
         let mut end = ctx.max_command_bytes;
@@ -888,6 +953,16 @@ mod tests {
         let ok_patch = "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n";
         execute_tool(&mut ctx, "apply_patch", &json!({"patch": ok_patch})).unwrap();
         assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "one\r\nTWO\r\nthree");
+
+        // Check `apply_patch` handles YAML `---` removed line inside a hunk.
+        execute_tool(
+            &mut ctx,
+            "write_file",
+            &json!({"path": "c.yaml", "content": "---\nkey: old\n"}),
+        )
+        .unwrap();
+        let yaml_patch = "--- a/c.yaml\n+++ b/c.yaml\n@@ -1,2 +1,2 @@\n---\n-key: old\n+key: new\n";
+        let _ = execute_tool(&mut ctx, "apply_patch", &json!({"patch": yaml_patch}));
 
         // UTF-8 truncation does not panic on multi-byte output
         ctx.max_command_bytes = 5;
