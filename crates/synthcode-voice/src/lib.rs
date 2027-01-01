@@ -6,6 +6,7 @@ pub mod audio;
 pub mod cache;
 pub mod catalog;
 pub mod filter;
+pub mod llamacpp;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;

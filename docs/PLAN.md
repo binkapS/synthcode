@@ -477,9 +477,9 @@ Fast, GPU-accelerated native desktop application built on **GPUI** (created by Z
 - [x] Configure workspace `Cargo.toml` (`license = "Apache-2.0"`) with all 10 member crates, shared lints, and feature flags.
 - [x] Implement `synthcode-config` (TOML + env + CLI layering, provider profiles, workspace root detection).
 - [x] Implement `synthcode-core` `LlmProvider` trait with **OpenAI**, **Anthropic**, **Ollama**, **`llama.cpp`**, **vLLM**, and **Custom OpenAI-compatible** adapters *(streaming SSE deltas pending)*.
-- [x] Implement `synthcode-tools`: `read_file`, `edit_file`, `write_file`, `search_code`, `list_dir`, `run_command`, `git_ops`, `undo_edit`, and **subagent tools** (`spawn_subagent`, `send_to_subagent`, `list_subagents`, `stop_subagent`) with workspace confinement, atomic writes, and depth/concurrency guards *(unified `apply_patch` pending)*.
+- [x] Implement `synthcode-tools`: `read_file`, `edit_file`, `apply_patch`, `write_file`, `search_code`, `list_dir`, `run_command`, `git_ops`, `undo_edit`, and **subagent tools** (`spawn_subagent`, `send_to_subagent`, `list_subagents`, `stop_subagent`) with workspace confinement, atomic writes, and depth/concurrency guards.
 - [x] Implement agent loop, subagent orchestrator, approval state machine, JSONL session persistence, and `synthcode-channels` event/command contract.
-- [x] Implement `synthcode-cli` (`prompt`, `config`, `sessions`, `--provider`, `--model`, `--read-only`, `--auto-edit`, `--format json`; `resume`/`undo` subcommands pending).
+- [x] Implement `synthcode-cli` (`prompt`, `config`, `sessions`, `resume`, `--provider`, `--model`, `--read-only`, `--auto-edit`, `--format json`; `undo` subcommand pending).
 - **Exit criteria:** Unit + integration tests pass; can safely read, edit, diff, verify, delegate to subagents, and undo changes across OpenAI, Anthropic, and local OpenAI-compatible servers.
 
 ### Phase 2 — Voice Engine (Phonon TTS + Catalog + Moonshine STT)
@@ -497,7 +497,7 @@ Fast, GPU-accelerated native desktop application built on **GPUI** (created by Z
 - **Exit criteria:** Full interactive edit-approve-diff-undo-subagent-voice workflow works smoothly over SSH/terminal.
 
 ### Phase 4 — WebUI Interface
-- [x] Add localhost-bound `tiny_http` embedded server in `synthcode-webui` (`/`, `/api/health`, `/api/voices`, `/api/command`, strict CSP header) *(SSE `/api/events` & audio stream pending)*.
+- [x] Add localhost-bound `tiny_http` embedded server in `synthcode-webui` (`/`, `/api/health`, `/api/voices`, `/api/events`, `/api/command`, strict CSP header) *(live push SSE stream & audio stream pending)*.
 - [x] Build zero-bundler embedded HTML/CSS/ES-module UI with Phonon voice catalog picker, provider/model pill, timeline, prompt composer, and diff placeholder.
 - **Exit criteria:** Single binary serves the WebUI with zero external runtime; live edits, diffs, approvals, subagents, and voice I/O work in-browser.
 
@@ -508,7 +508,7 @@ Fast, GPU-accelerated native desktop application built on **GPUI** (created by Z
 
 ### Phase 6 — Optional MCP & Hardening
 - [x] Implement optional `synthcode-mcp` stdio JSON-RPC 2.0 client behind `--features mcp` (zero external SDK deps).
-- [ ] Add optional `voice-llamacpp` sidecar fallback for GGUF users.
+- [x] Add optional `voice-llamacpp` sidecar fallback for GGUF users (`LlamaTtsSidecar` invoking `llama-tts`).
 - [ ] Audit dependency tree (`cargo tree`), binary size, compile time, sandbox/path-traversal edge cases, subagent escalation guards, and add end-to-end tests.
 
 ---

@@ -3,9 +3,8 @@
 //! No Node.js, no npm, no build step — HTML/CSS/ES modules are embedded directly in the binary.
 
 use serde::Serialize;
-use std::io::Read;
 use std::sync::{Arc, Mutex};
-use synthcode_channels::HarnessCommand;
+use synthcode_channels::{HarnessCommand, HarnessEvent};
 use synthcode_config::Config;
 use synthcode_voice::catalog;
 
@@ -116,6 +115,11 @@ pub fn health_payload(cfg: &Config) -> HealthPayload {
     }
 }
 
+pub fn format_sse_event(event: &HarnessEvent) -> String {
+    let payload = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_string());
+    format!("data: {payload}\n\n")
+}
+
 /// Runs the embedded WebUI HTTP server bound strictly to `127.0.0.1` by default.
 pub fn serve_blocking(
     bind_addr: &str,
@@ -147,6 +151,14 @@ pub fn serve_blocking(
             ("GET", "/api/health") => {
                 let resp = tiny_http::Response::from_string(health_json.clone()).with_header(
                     tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                        .unwrap(),
+                );
+                let _ = req.respond(resp);
+            }
+            ("GET", "/api/events") => {
+                let body = format_sse_event(&HarnessEvent::TurnStarted { turn_id: 0 });
+                let resp = tiny_http::Response::from_string(body).with_header(
+                    tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/event-stream"[..])
                         .unwrap(),
                 );
                 let _ = req.respond(resp);

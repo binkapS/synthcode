@@ -1,5 +1,6 @@
 //! Code-editing tool suite for synthcode (Apache-2.0).
 
+pub mod patch;
 pub mod snapshot;
 pub mod workspace;
 
@@ -127,6 +128,17 @@ pub fn tool_schemas(include_subagents: bool) -> Vec<ToolSchema> {
             }),
         },
         ToolSchema {
+            name: "apply_patch".into(),
+            description: "Apply a unified diff patch atomically across one or more workspace files.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "patch": { "type": "string" }
+                },
+                "required": ["patch"]
+            }),
+        },
+        ToolSchema {
             name: "write_file".into(),
             description: "Create or overwrite a file atomically inside the workspace.".into(),
             parameters: json!({
@@ -249,7 +261,10 @@ pub fn tool_schemas(include_subagents: bool) -> Vec<ToolSchema> {
 }
 
 pub fn is_mutating_tool(name: &str) -> bool {
-    matches!(name, "edit_file" | "write_file" | "run_command" | "undo_edit")
+    matches!(
+        name,
+        "edit_file" | "apply_patch" | "write_file" | "run_command" | "undo_edit"
+    )
 }
 
 /// Executes a local (non-subagent) tool call.
@@ -261,6 +276,7 @@ pub fn execute_tool(
     match name {
         "read_file" => read_file(ctx, args),
         "edit_file" => edit_file(ctx, args),
+        "apply_patch" => apply_patch_tool(ctx, args),
         "write_file" => write_file(ctx, args),
         "search_code" => search_code(ctx, args),
         "list_dir" => list_dir(ctx, args),
@@ -341,6 +357,34 @@ fn edit_file(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, ToolErro
         diff,
         rel,
     ))
+}
+
+fn apply_patch_tool(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
+    let raw_patch = req_str(args, "patch")?;
+    let file_patches =
+        patch::parse_unified_patch(raw_patch).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
+
+    let mut changed_files = Vec::new();
+    let mut combined_diff = String::new();
+    for fp in file_patches {
+        let path = resolve_confined(&ctx.workspace_root, &fp.path)?;
+        ctx.locks.acquire(&ctx.owner_id, &path)?;
+        let old = fs::read_to_string(&path)?;
+        let new =
+            patch::apply_hunks(&old, &fp.hunks).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
+        ctx.snapshots.record(ctx.turn_id, &path)?;
+        atomic_write(&path, new.as_bytes())?;
+        let rel = display_rel(&ctx.workspace_root, &path);
+        combined_diff.push_str(&unified_diff(&rel, &old, &new));
+        changed_files.push(rel);
+    }
+
+    Ok(ToolOutput {
+        ok: true,
+        text: format!("Patched {} file(s): {}", changed_files.len(), changed_files.join(", ")),
+        diff: Some(combined_diff),
+        changed_files,
+    })
 }
 
 fn write_file(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
@@ -599,6 +643,27 @@ mod tests {
         assert!(matches!(err, ToolError::AmbiguousTarget { count: 2, .. }));
         // Original file remains untouched.
         assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "foo bar foo\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_patch_updates_and_reverts() {
+        let dir = temp_workspace("patch");
+        let mut ctx = ToolContext::new(dir.clone(), "main");
+        execute_tool(
+            &mut ctx,
+            "write_file",
+            &json!({"path": "lib.rs", "content": "fn a() {}\nfn b() {}\nfn c() {}\n"}),
+        )
+        .unwrap();
+
+        let diff = "--- a/lib.rs\n+++ b/lib.rs\n@@ -1,3 +1,3 @@\n fn a() {}\n-fn b() {}\n+fn b_new() {}\n fn c() {}\n";
+        let out = execute_tool(&mut ctx, "apply_patch", &json!({"patch": diff})).unwrap();
+        assert_eq!(out.changed_files, vec!["lib.rs"]);
+        assert!(fs::read_to_string(dir.join("lib.rs")).unwrap().contains("fn b_new()"));
+
+        execute_tool(&mut ctx, "undo_edit", &json!({"scope": "last_edit"})).unwrap();
+        assert!(fs::read_to_string(dir.join("lib.rs")).unwrap().contains("fn b()"));
         let _ = fs::remove_dir_all(&dir);
     }
 

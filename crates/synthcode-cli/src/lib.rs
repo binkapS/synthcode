@@ -14,6 +14,7 @@ synthcode — minimal Rust code-editing harness (Apache-2.0)
 USAGE:
   synthcode [OPTIONS] [PROMPT...]
   synthcode sessions
+  synthcode resume <SESSION_ID>
   synthcode config
   synthcode voice list [--group us|uk|character|custom] [--query <TEXT>]
   synthcode voice info
@@ -130,6 +131,17 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                         paths.moonshine_preset_dir(&cfg.voice.stt_model).display(),
                     );
                 }
+            }
+            return Ok(0);
+        }
+        "resume" => {
+            let Some(id) = rest.get(1).map(|s| s.to_string_lossy()) else {
+                eprintln!("usage: synthcode resume <SESSION_ID>");
+                return Ok(1);
+            };
+            let entries = session::load_session(&id)?;
+            for entry in entries {
+                println!("[{}] {}", entry.kind, entry.text);
             }
             return Ok(0);
         }
