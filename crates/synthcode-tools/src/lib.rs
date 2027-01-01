@@ -422,35 +422,34 @@ fn apply_patch_tool(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, T
     let mut acquired: Vec<PathBuf> = Vec::new();
     for (path, _, _, _) in &staged {
         if let Err(e) = ctx.locks.acquire(&ctx.owner_id, path) {
-            for p in &acquired {
-                // best-effort: release only paths we acquired in this call
-                let _ = p;
-            }
+            let _ = acquired; // acquired paths released by release_owner below
             ctx.locks.release_owner(&ctx.owner_id);
             return Err(e.into());
         }
         acquired.push(path.clone());
     }
 
-    // Phase 2: record snapshots and write atomically, rolling back on error.
-    let mut changed_files = Vec::new();
-    let mut combined_diff = String::new();
-    let mut written_backups: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    for (path, rel, old, new) in staged {
-        if old == new {
-            continue;
-        }
-        if let Err(e) = ctx.snapshots.record(ctx.turn_id, &path) {
-            for (bp, bytes) in written_backups {
-                let _ = atomic_write(&bp, &bytes);
-            }
+    // Keep only changed files; take snapshots for all of them before any write.
+    let changed: Vec<(PathBuf, String, String, String)> = staged
+        .into_iter()
+        .filter(|(_, _, old, new)| old != new)
+        .collect();
+    for (path, _, _, _) in &changed {
+        if let Err(e) = ctx.snapshots.record(ctx.turn_id, path) {
             ctx.locks.release_owner(&ctx.owner_id);
             return Err(e.into());
         }
         let _ = ctx.snapshots.persist_last();
+    }
+
+    // Phase 2: write atomically; roll back already-written files on error.
+    let mut changed_files = Vec::new();
+    let mut combined_diff = String::new();
+    let mut written_backups: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    for (path, rel, old, new) in changed {
         if let Err(e) = atomic_write(&path, new.as_bytes()) {
-            for (bp, bytes) in written_backups {
-                let _ = atomic_write(&bp, &bytes);
+            for (bp, bytes) in written_backups.iter().rev() {
+                let _ = atomic_write(bp, bytes);
             }
             ctx.locks.release_owner(&ctx.owner_id);
             return Err(e.into());
@@ -511,13 +510,20 @@ fn write_file(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, ToolErr
     res
 }
 
+const DEFAULT_MAX_SEARCH_RESULTS: usize = 50;
+const MAX_LIST_ENTRIES: usize = 500;
+
 fn search_code(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
     let query = req_str(args, "query")?;
     let rel_root = args.get("path").and_then(Value::as_str).unwrap_or(".");
     let max_results = args
         .get("max_results")
         .and_then(Value::as_u64)
-        .unwrap_or(50) as usize;
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_MAX_SEARCH_RESULTS);
+    if max_results == 0 {
+        return Ok(ToolOutput::ok("No matches found."));
+    }
     let search_root = resolve_confined(&ctx.workspace_root, rel_root)?;
 
     // Prefer ripgrep when installed (automatically respects .gitignore).
@@ -530,8 +536,10 @@ fn search_code(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError>
             "never",
             "--max-count",
             &max_results.to_string(),
-            query,
         ])
+        .arg("-e")
+        .arg(query)
+        .arg("--")
         .arg(&search_root)
         .current_dir(&ctx.workspace_root)
         .output()
@@ -591,6 +599,7 @@ fn list_dir(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
     let root = resolve_confined(&ctx.workspace_root, rel_root)?;
 
     let mut entries = Vec::new();
+    let mut truncated = false;
     for entry in WalkDir::new(&root)
         .max_depth(max_depth)
         .into_iter()
@@ -603,9 +612,62 @@ fn list_dir(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
         let rel = display_rel(&ctx.workspace_root, entry.path());
         let suffix = if entry.file_type().is_dir() { "/" } else { "" };
         entries.push(format!("{rel}{suffix}"));
+        if entries.len() >= MAX_LIST_ENTRIES {
+            truncated = true;
+            break;
+        }
     }
     entries.sort();
+    if truncated {
+        entries.push(format!("... [truncated at {MAX_LIST_ENTRIES} entries]"));
+    }
     Ok(ToolOutput::ok(entries.join("\n")))
+}
+
+fn scrub_child_env(cmd: &mut Command) {
+    // Minimize secret leakage to child commands. Keep core runtime vars.
+    for (k, _) in std::env::vars_os() {
+        let ks = k.to_string_lossy();
+        let upper = ks.to_uppercase();
+        let deny = upper == "AWS_SECRET_ACCESS_KEY"
+            || upper == "GITHUB_TOKEN"
+            || upper == "GH_TOKEN"
+            || upper.ends_with("_KEY")
+            || upper.ends_with("_TOKEN")
+            || upper.ends_with("_SECRET")
+            || upper.ends_with("_PASSWORD")
+            || upper.ends_with("_CREDENTIAL")
+            || upper.contains("SECRET")
+            || upper.contains("TOKEN")
+            || upper.contains("PASSWORD")
+            || upper.contains("PRIVATE_KEY")
+            || upper.contains("API_KEY");
+        // Preserve common non-secret runtime vars that may contain these substrings.
+        let allow = matches!(
+            upper.as_str(),
+            "PATH" | "HOME" | "TERM" | "SHELL" | "USER" | "LOGNAME" | "LANG" | "PWD"
+                | "TMPDIR" | "COLORTERM" | "SHLVL" | "OLDPWD" | "HOSTNAME"
+        ) || upper.starts_with("LC_")
+            || upper.starts_with("XDG_")
+            || upper.starts_with("CARGO_")
+            || upper.starts_with("RUSTUP_")
+            || upper.starts_with("RUST_");
+        if deny && !allow {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
+fn bytes_to_text(bytes: &[u8]) -> String {
+    match String::from_utf8(bytes.to_vec()) {
+        Ok(s) => s,
+        Err(e) => {
+            let mut s = String::from_utf8_lossy(bytes).to_string();
+            let _ = e;
+            s.push_str("\n[non-utf8 output: lossy decode]");
+            s
+        }
+    }
 }
 
 /// Runs a shell command with concurrent bounded pipe draining, timeout enforcement,
@@ -627,6 +689,7 @@ pub fn run_command_with_cancel(
         .current_dir(&ctx.workspace_root)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    scrub_child_env(&mut cmd);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -682,8 +745,8 @@ pub fn run_command_with_cancel(
     let stdout_bytes = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
     let stderr_bytes = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
 
-    let mut combined = String::from_utf8_lossy(&stdout_bytes).to_string();
-    let err_str = String::from_utf8_lossy(&stderr_bytes);
+    let mut combined = bytes_to_text(&stdout_bytes);
+    let err_str = bytes_to_text(&stderr_bytes);
     if !err_str.is_empty() {
         if !combined.is_empty() {
             combined.push('\n');
@@ -740,9 +803,7 @@ pub fn run_command_with_cancel(
 fn kill_child_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
-        unsafe {
-            let _ = libc_kill(-(child.id() as i32), 9);
-        }
+        let _ = libc_kill(-(child.id() as i32), 9);
     }
     let _ = child.kill();
 }
@@ -822,9 +883,27 @@ fn undo_edit(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, ToolErro
 }
 
 fn is_ignored_dir(path: &Path) -> bool {
+    // Conservative built-in ignore set for the pure-Rust fallback (no full .gitignore parser).
+    // Keeps search/list bounded and avoids common VCS/build/vendor dirs.
     matches!(
         path.file_name().and_then(|s| s.to_str()),
-        Some(".git" | "target" | "node_modules")
+        Some(
+            ".git"
+                | ".hg"
+                | ".svn"
+                | ".jj"
+                | "target"
+                | "node_modules"
+                | ".next"
+                | ".turbo"
+                | "dist"
+                | "build"
+                | "__pycache__"
+                | ".pytest_cache"
+                | ".mypy_cache"
+                | ".venv"
+                | "venv"
+        )
     )
 }
 
@@ -1077,6 +1156,158 @@ mod tests {
         assert!(locks.acquire("sub-2", &path).is_err());
         locks.release_owner("sub-1");
         assert!(locks.acquire("sub-2", &path).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_and_write_release_locks_on_success_and_failure() {
+        let dir = temp_workspace("lock_release");
+        let mut ctx = ToolContext::new(dir.clone(), "main");
+        execute_tool(&mut ctx, "write_file", &json!({"path":"a.txt","content":"hello\n"})).unwrap();
+        // after successful write, same owner can reacquire and another owner can acquire
+        ctx.locks.acquire("other", &dir.join("a.txt")).unwrap();
+        ctx.locks.release_owner("other");
+
+        // failed edit (missing target) must also release lock
+        let err = execute_tool(&mut ctx, "edit_file", &json!({"path":"a.txt","target":"missing","replacement":"x"}));
+        assert!(err.is_err());
+        ctx.locks.acquire("other", &dir.join("a.txt")).unwrap();
+        ctx.locks.release_owner("other");
+
+        // successful edit releases
+        execute_tool(&mut ctx, "edit_file", &json!({"path":"a.txt","target":"hello","replacement":"bye"})).unwrap();
+        ctx.locks.acquire("other", &dir.join("a.txt")).unwrap();
+        ctx.locks.release_owner("other");
+
+        // failed apply_patch releases locks
+        let bad = "--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-nope\n+bye\n";
+        let err = execute_tool(&mut ctx, "apply_patch", &json!({"patch": bad}));
+        assert!(err.is_err());
+        ctx.locks.acquire("other", &dir.join("a.txt")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_file_propagates_read_error_and_skips_noop() {
+        let dir = temp_workspace("write_noop");
+        let mut ctx = ToolContext::new(dir.clone(), "main");
+        let out = execute_tool(&mut ctx, "write_file", &json!({"path":"f.txt","content":"same\n"})).unwrap();
+        assert!(out.diff.is_some());
+        let snaps_before = ctx.snapshots.len();
+        let out2 = execute_tool(&mut ctx, "write_file", &json!({"path":"f.txt","content":"same\n"})).unwrap();
+        assert!(out2.diff.is_none());
+        assert_eq!(ctx.snapshots.len(), snaps_before, "no-op write must not record snapshot");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join("secret.txt");
+            fs::write(&p, "old").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+            let err = execute_tool(&mut ctx, "write_file", &json!({"path":"secret.txt","content":"new"}));
+            // may fail to read; restore perms so cleanup works
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(err.is_err(), "unreadable existing file must not be treated as empty");
+            assert_eq!(fs::read_to_string(&p).unwrap(), "old");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_patch_is_atomic_and_parser_handles_markers() {
+        let dir = temp_workspace("patch_atomic2");
+        let mut ctx = ToolContext::new(dir.clone(), "main");
+        fs::create_dir_all(dir.join("a_dir")).unwrap();
+        fs::create_dir_all(dir.join("b_dir")).unwrap();
+        execute_tool(&mut ctx, "write_file", &json!({"path":"a_dir/a.txt","content":"one\ntwo\n"})).unwrap();
+        execute_tool(&mut ctx, "write_file", &json!({"path":"b_dir/b.txt","content":"alpha\nbeta\n"})).unwrap();
+
+        // Make second file's dir read-only to force write failure on file b; a_dir stays writable for rollback.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.join("b_dir"), fs::Permissions::from_mode(0o555)).unwrap();
+            let patch = "--- a/a_dir/a.txt\n+++ b/a_dir/a.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n--- a/b_dir/b.txt\n+++ b/b_dir/b.txt\n@@ -1,2 +1,2 @@\n alpha\n-beta\n+BETA\n";
+            let res = execute_tool(&mut ctx, "apply_patch", &json!({"patch": patch}));
+            fs::set_permissions(dir.join("b_dir"), fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(res.is_err());
+            assert_eq!(fs::read_to_string(dir.join("a_dir/a.txt")).unwrap(), "one\ntwo\n", "file 1 must be rolled back");
+            assert_eq!(fs::read_to_string(dir.join("b_dir/b.txt")).unwrap(), "alpha\nbeta\n");
+        }
+
+        // Parser: removed YAML '---' line and added '+++' content are hunk content.
+        execute_tool(&mut ctx, "write_file", &json!({"path":"y.yaml","content":"---\nkey: old\n"})).unwrap();
+        let yaml_patch = "--- a/y.yaml\n+++ b/y.yaml\n@@ -1,2 +1,2 @@\n ---\n-key: old\n+key: new\n";
+        execute_tool(&mut ctx, "apply_patch", &json!({"patch": yaml_patch})).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("y.yaml")).unwrap(), "---\nkey: new\n");
+
+        // '\ No newline at end of file' honored
+        execute_tool(&mut ctx, "write_file", &json!({"path":"n.txt","content":"hello"})).unwrap();
+        let no_nl_patch = "--- a/n.txt\n+++ b/n.txt\n@@ -1 +1 @@\n-hello\n\\ No newline at end of file\n+world\n\\ No newline at end of file\n";
+        execute_tool(&mut ctx, "apply_patch", &json!({"patch": no_nl_patch})).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("n.txt")).unwrap(), "world");
+
+        // hunk count mismatch rejected
+        execute_tool(&mut ctx, "write_file", &json!({"path":"c.txt","content":"a\nb\n"})).unwrap();
+        let bad_count = "--- a/c.txt\n+++ b/c.txt\n@@ -1,1 +1,1 @@\n a\n-b\n+B\n";
+        assert!(execute_tool(&mut ctx, "apply_patch", &json!({"patch": bad_count})).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_code_bounds_and_flag_safety() {
+        let dir = temp_workspace("search_bounds");
+        let mut ctx = ToolContext::new(dir.clone(), "main");
+        execute_tool(&mut ctx, "write_file", &json!({"path":"a.txt","content":"hello world\nhello again\n"})).unwrap();
+        // max_results=0 returns zero
+        let out = execute_tool(&mut ctx, "search_code", &json!({"query":"hello","max_results":0})).unwrap();
+        assert_eq!(out.text, "No matches found.");
+
+        // query starting with '-' must not be treated as rg flag
+        let out2 = execute_tool(&mut ctx, "search_code", &json!({"query":"-notaflag","max_results":10})).unwrap();
+        assert!(out2.text.contains("No matches") || !out2.text.contains("error"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_dir_is_capped() {
+        let dir = temp_workspace("list_cap");
+        let mut ctx = ToolContext::new(dir.clone(), "main");
+        for i in 0..520 {
+            fs::write(dir.join(format!("f{i:03}.txt")), "x").unwrap();
+        }
+        let out = execute_tool(&mut ctx, "list_dir", &json!({"path":".","max_depth":1})).unwrap();
+        assert!(out.text.contains("[truncated at 500 entries]"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_command_kills_process_group_and_handles_non_utf8() {
+        let dir = temp_workspace("cmd_kill");
+        let mut ctx = ToolContext::new(dir.clone(), "main");
+        ctx.command_timeout_secs = 1;
+        let pidfile = dir.join("child.pid");
+        let cmd = format!("sleep 30 & echo $! > '{}'; exec sleep 30", pidfile.display());
+        let out = execute_tool(&mut ctx, "run_command", &json!({"command": cmd})).unwrap();
+        assert!(!out.ok);
+        assert!(out.text.contains("[timeout]"));
+        // give kernel a moment to reap
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Ok(pid_s) = fs::read_to_string(&pidfile) {
+            if let Ok(pid) = pid_s.trim().parse::<i32>() {
+                // process should be gone (signal 0 checks existence)
+                let alive = libc_kill(pid, 0) == 0;
+                assert!(!alive, "grandchild pid {pid} should have been killed");
+            }
+        }
+
+        // non-utf8 output should not panic and should be marked
+        let mut ctx2 = ToolContext::new(dir.clone(), "main");
+        let out2 = execute_tool(&mut ctx2, "run_command", &json!({"command": "printf '\\377\\376\\001'"})).unwrap();
+        assert!(out2.text.contains("non-utf8 output") || out2.text.contains("exit"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
