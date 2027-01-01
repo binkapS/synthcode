@@ -64,6 +64,130 @@ pub fn non_sse_pre_check(
     Ok(())
 }
 
+enum LineChunk {
+    Line(String),
+    Io(std::io::Error),
+    Eof,
+}
+
+/// Spawn a thread that forwards lines from a blocking `BufRead` so the consumer
+/// can poll with cancel/deadline checks. The thread is intentionally detached:
+/// if the consumer returns early (cancel/deadline), the thread may remain
+/// blocked on the underlying read until the ureq read timeout (120s) frees it.
+fn spawn_line_reader<R: BufRead + Send + 'static>(
+    reader: R,
+) -> std::sync::mpsc::Receiver<LineChunk> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line_res in reader.lines() {
+            match line_res {
+                Ok(line) => {
+                    if tx.send(LineChunk::Line(line)).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(LineChunk::Io(e));
+                    return;
+                }
+            }
+        }
+        let _ = tx.send(LineChunk::Eof);
+    });
+    rx
+}
+
+fn next_line_interruptible(
+    provider: &str,
+    rx: &std::sync::mpsc::Receiver<LineChunk>,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<Option<String>, ProviderError> {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ProviderError::Cancelled);
+        }
+        if Instant::now() > deadline {
+            return Err(ProviderError::Http {
+                provider: provider.to_string(),
+                message: format!("request deadline exceeded ({REQUEST_DEADLINE_SECS}s)"),
+            });
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(LineChunk::Line(line)) => return Ok(Some(line)),
+            Ok(LineChunk::Io(e)) => {
+                return Err(ProviderError::Http {
+                    provider: provider.to_string(),
+                    message: e.to_string(),
+                });
+            }
+            Ok(LineChunk::Eof) => return Ok(None),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+        }
+    }
+}
+
+/// Read a non-SSE response body with cancel/deadline polling. The blocking read
+/// runs on a detached helper thread so a stalled body cannot pin the worker past
+/// the cancel check interval (the thread itself is bounded by the ureq read
+/// timeout).
+fn read_json_body_interruptible<R: std::io::Read + Send + 'static>(
+    provider: &str,
+    mut reader: R,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<Value, ProviderError> {
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match std::io::Read::read(&mut reader, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            }
+        }
+    });
+
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ProviderError::Cancelled);
+        }
+        if Instant::now() > deadline {
+            return Err(ProviderError::Http {
+                provider: provider.to_string(),
+                message: format!("request deadline exceeded ({REQUEST_DEADLINE_SECS}s)"),
+            });
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ok(chunk)) => out.extend_from_slice(&chunk),
+            Ok(Err(e)) => {
+                return Err(ProviderError::Parse {
+                    provider: provider.to_string(),
+                    message: e.to_string(),
+                });
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    serde_json::from_slice(&out).map_err(|e| ProviderError::Parse {
+        provider: provider.to_string(),
+        message: e.to_string(),
+    })
+}
+
+
 fn should_send_stream_options(provider_id: &str) -> bool {
     // Conservative: only OpenAI proper is known to support stream_options.include_usage.
     // Ollama/llama.cpp/vLLM/custom OpenAI-compatible endpoints vary.
@@ -310,10 +434,7 @@ impl LlmProvider for OpenAiCompatProvider {
         }
         // Honor cancel/deadline before the blocking non-SSE read as well.
         non_sse_pre_check(&self.id, cancel, deadline)?;
-        let data: Value = resp.into_json().map_err(|e| ProviderError::Parse {
-            provider: self.id.clone(),
-            message: e.to_string(),
-        })?;
+        let data: Value = read_json_body_interruptible(&self.id, resp.into_reader(), cancel, deadline)?;
 
         let parsed = parse_openai_response(&self.id, &data)?;
         if !parsed.text.is_empty() {
@@ -325,7 +446,7 @@ impl LlmProvider for OpenAiCompatProvider {
 
 /// Reads an OpenAI-compatible SSE stream (`data: {...}` / `data: [DONE]`),
 /// emitting `ProviderEvent::TextDelta` chunks live and reassembling streamed tool calls.
-pub fn read_openai_sse_stream<R: BufRead>(
+pub fn read_openai_sse_stream<R: BufRead + Send + 'static>(
     provider: &str,
     reader: R,
     cancel: &AtomicBool,
@@ -338,20 +459,8 @@ pub fn read_openai_sse_stream<R: BufRead>(
     let mut completion_tokens = 0usize;
     let mut malformed_sse = 0usize;
 
-    for line_res in reader.lines() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(ProviderError::Cancelled);
-        }
-        if Instant::now() > deadline {
-            return Err(ProviderError::Http {
-                provider: provider.to_string(),
-                message: format!("request deadline exceeded ({REQUEST_DEADLINE_SECS}s)"),
-            });
-        }
-        let line = line_res.map_err(|e| ProviderError::Http {
-            provider: provider.to_string(),
-            message: e.to_string(),
-        })?;
+    let rx = spawn_line_reader(reader);
+    while let Some(line) = next_line_interruptible(provider, &rx, cancel, deadline)? {
         let data_str = match line.strip_prefix("data:") {
             Some(v) => v,
             None => continue,
@@ -692,10 +801,7 @@ impl LlmProvider for AnthropicProvider {
         }
         // Honor cancel/deadline before the blocking non-SSE read as well.
         non_sse_pre_check(&self.id, cancel, deadline)?;
-        let data: Value = resp.into_json().map_err(|e| ProviderError::Parse {
-            provider: self.id.clone(),
-            message: e.to_string(),
-        })?;
+        let data: Value = read_json_body_interruptible(&self.id, resp.into_reader(), cancel, deadline)?;
 
         let parsed = parse_anthropic_response(&self.id, &data)?;
         if !parsed.text.is_empty() {
@@ -707,7 +813,7 @@ impl LlmProvider for AnthropicProvider {
 
 /// Reads an Anthropic Messages API SSE stream, emitting `TextDelta` chunks live
 /// and reassembling `tool_use` input JSON blocks.
-pub fn read_anthropic_sse_stream<R: BufRead>(
+pub fn read_anthropic_sse_stream<R: BufRead + Send + 'static>(
     provider: &str,
     reader: R,
     cancel: &AtomicBool,
@@ -720,20 +826,8 @@ pub fn read_anthropic_sse_stream<R: BufRead>(
     let mut completion_tokens = 0usize;
     let mut malformed_sse = 0usize;
 
-    for line_res in reader.lines() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(ProviderError::Cancelled);
-        }
-        if Instant::now() > deadline {
-            return Err(ProviderError::Http {
-                provider: provider.to_string(),
-                message: format!("request deadline exceeded ({REQUEST_DEADLINE_SECS}s)"),
-            });
-        }
-        let line = line_res.map_err(|e| ProviderError::Http {
-            provider: provider.to_string(),
-            message: e.to_string(),
-        })?;
+    let rx = spawn_line_reader(reader);
+    while let Some(line) = next_line_interruptible(provider, &rx, cancel, deadline)? {
         let data_str = match line.strip_prefix("data:") {
             Some(v) => v,
             None => continue,
@@ -1175,6 +1269,165 @@ mod tests {
         assert!(
             matches!(err, ProviderError::Cancelled),
             "expected Cancelled on non-SSE path with pre-set cancel, got {err:?} (url {url})"
+        );
+    }
+
+    fn spawn_sse_stall_server() -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 16384];
+            let _ = stream.read(&mut buf);
+            let resp = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Cache-Control: no-cache\r\n",
+                "Connection: close\r\n",
+                "\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            // Stall: keep connection open without sending [DONE] or more data.
+            std::thread::sleep(Duration::from_secs(8));
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    #[test]
+    fn openai_sse_mid_stream_cancel_returns_quickly() {
+        let (base_url, _server) = spawn_sse_stall_server();
+        let p = OpenAiCompatProvider {
+            id: "openai".into(),
+            base_url,
+            model: "m".into(),
+            api_key: None,
+            extra_headers: BTreeMap::new(),
+        };
+        let req = ChatRequest {
+            messages: vec![ChatMessage::user("hi")],
+            tools: vec![],
+        };
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel2 = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            cancel2.store(true, Ordering::Relaxed);
+        });
+
+        let start = Instant::now();
+        let err = p.complete(&req, &cancel, &mut |_| {}).unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(err, ProviderError::Cancelled),
+            "expected Cancelled, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "cancel should interrupt blocked SSE read quickly, took {elapsed:?}"
+        );
+    }
+
+    fn spawn_stalled_json_body_server() -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 16384];
+            let _ = stream.read(&mut buf);
+            // Declare a larger content-length than we actually send, then stall.
+            let headers = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: application/json\r\n",
+                "Content-Length: 500\r\n",
+                "Connection: close\r\n",
+                "\r\n"
+            );
+            let _ = stream.write_all(headers.as_bytes());
+            let _ = stream.write_all(b"{\"content\":");
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_secs(8));
+        });
+        // Anthropic provider posts to base_url directly.
+        (format!("http://{addr}/v1/messages"), handle)
+    }
+
+    #[test]
+    fn non_sse_stalled_body_cancel_returns_quickly() {
+        let (url, _server) = spawn_stalled_json_body_server();
+        let p = AnthropicProvider {
+            id: "anthropic".into(),
+            base_url: url,
+            model: "m".into(),
+            api_key: Some("k".into()),
+            extra_headers: BTreeMap::new(),
+        };
+        let req = ChatRequest {
+            messages: vec![ChatMessage::user("hi")],
+            tools: vec![],
+        };
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel2 = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            cancel2.store(true, Ordering::Relaxed);
+        });
+
+        let start = Instant::now();
+        let err = p.complete(&req, &cancel, &mut |_| {}).unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(err, ProviderError::Cancelled),
+            "expected Cancelled, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "cancel should interrupt stalled non-SSE body read quickly, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn openai_sse_deadline_still_errors_without_cancel() {
+        // A stream that sends one SSE data line then stalls should hit the deadline
+        // (not cancel) and surface the same deadline error text as before.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n");
+            let _ = s.flush();
+            std::thread::sleep(Duration::from_secs(3));
+        });
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let start = Instant::now();
+        let err = read_openai_sse_stream(
+            "openai",
+            BufReader::new(stream),
+            &cancel,
+            deadline,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        match err {
+            ProviderError::Http { provider, message } => {
+                assert_eq!(provider, "openai");
+                assert!(
+                    message.contains("request deadline exceeded"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected deadline Http error, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "deadline should fire quickly, took {elapsed:?}"
         );
     }
 }
