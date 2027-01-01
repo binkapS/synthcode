@@ -169,8 +169,8 @@ pub fn download_moonshine_model(
 ) -> Result<Vec<PathBuf>, CacheError> {
     let normalized = preset.strip_prefix("moonshine-").unwrap_or(preset);
     let repo = match normalized {
-        "tiny" => "UsefulSensors/moonshine-tiny",
-        _ => "UsefulSensors/moonshine-base",
+        "tiny" => "onnx-community/moonshine-tiny-ONNX",
+        _ => "onnx-community/moonshine-base-ONNX",
     };
     let dest_dir = paths.moonshine_preset_dir(normalized);
     fs::create_dir_all(&dest_dir)?;
