@@ -25,7 +25,48 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <title>Synthcode — Workbench</title>
   <style>
-    :root { color-scheme:dark; --bg:#0d1013; --panel:#13171b; --raised:#1a2025; --line:#252c33; --text:#edf1f5; --muted:#8995a2; --quiet:#5d6874; --lime:#c8f169; --lime-dim:#a9d94c; --blue:#9ab7ff; --red:#ff817a; --amber:#f3c477; --mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace; --sans:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+    :root {
+      color-scheme: dark;
+      /* Spec semantic tokens (§2.1) — literals live only in this palette block. */
+      --color-canvas: #03070c;
+      --color-surface: #08121c;
+      --color-surface-elevated: #0c1a27;
+      --color-border: rgba(85,231,255,.16);
+      --color-text-primary: #d9f6ff;
+      --color-text-muted: #7e9db1;
+      --color-accent: #55e7ff;
+      --color-info: #9ab7ff;
+      --color-success: #63ffc4;
+      --color-warning: #ffbd6b;
+      --color-error: #ff6683;
+      --color-focus: #55e7ff;
+      /* Derived/legacy aliases (mapped to semantic tokens) for existing rules. */
+      --void: var(--color-canvas);
+      --bg: #050a10;
+      --panel: var(--color-surface);
+      --raised: var(--color-surface-elevated);
+      --line: var(--color-border);
+      --line-2: rgba(85,231,255,.32);
+      --line-hot: rgba(85,231,255,.62);
+      --cyan: var(--color-accent);
+      --cyan-soft: #a4f4ff;
+      --cyan-dim: #28798b;
+      --violet: #a988ff;
+      --magenta: #ff63cf;
+      --amber: var(--color-warning);
+      --green: var(--color-success);
+      --red: var(--color-error);
+      --text: var(--color-text-primary);
+      --white: #f2fdff;
+      --muted: var(--color-text-muted);
+      --dim: #466477;
+      --quiet: #5d6874;
+      --lime: #c8f169;
+      --lime-dim: #a9d94c;
+      --blue: var(--color-info);
+      --mono: "SFMono-Regular",Consolas,"Liberation Mono",monospace;
+      --sans: Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+    }
     * { box-sizing:border-box; }
     body { margin:0; height:100vh; min-height:520px; overflow:hidden; background:var(--bg); color:var(--text); font:13px/1.5 var(--sans); }
     button,input,select { font:inherit; }
@@ -125,8 +166,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     .statusbar .status-live { color:#afc29d; }
     @media(max-width:1050px) { .layout { grid-template-columns:205px minmax(350px,1fr); } .inspector { display:none; } }
     @media(max-width:1050px) { .welcome { margin-top:3vh; } }
-    @media(max-width:700px) { body { min-height:0; } .app { grid-template-rows:52px 1fr 25px; } .topbar { padding:0 12px; gap:10px; } .brand { min-width:0; } .brand small,.workspace-name,.live,#mode { display:none; } .layout { grid-template-columns:1fr; } .sidebar { display:none; } .session-head { padding:13px 15px; } .feed { padding:14px 15px; } .composer-wrap { padding:8px 12px 13px; } .session-meta { display:none; } .welcome { margin-top:2vh; } .welcome-mark { width:40px; height:40px; margin-top:12px; font-size:20px; } .welcome h1 { margin:10px 0 6px; font-size:26px; } .welcome p { margin-bottom:14px; font-size:11px; line-height:1.55; } .suggestions { grid-template-columns:1fr; gap:7px; } .suggestion { min-height:0; padding:9px 10px; } .suggestion .suggestion-icon { float:left; margin:0 10px 0 0; } .welcome-foot { gap:8px; margin-top:10px; font-size:8px; } }
-    :root { --void:#03070c; --bg:#050a10; --panel:#08121c; --raised:#0c1a27; --line:rgba(85,231,255,.16); --line-2:rgba(85,231,255,.32); --line-hot:rgba(85,231,255,.62); --cyan:#55e7ff; --cyan-soft:#a4f4ff; --cyan-dim:#28798b; --violet:#a988ff; --magenta:#ff63cf; --amber:#ffbd6b; --green:#63ffc4; --red:#ff6683; --text:#d9f6ff; --white:#f2fdff; --muted:#7e9db1; --dim:#466477; color-scheme:dark; }
+    @media(max-width:700px) { body { min-height:0; } .app { grid-template-rows:52px 1fr 25px; } .topbar { padding:0 12px; gap:10px; } .brand { min-width:0; } .brand small,.workspace-name,#mode { display:none; } .live { font-size:7px; gap:4px; } #reconnect-btn { font-size:7px !important; } .layout { grid-template-columns:1fr; } .sidebar { display:flex; } .session-head { padding:13px 15px; } .feed { padding:14px 15px; } .composer-wrap { padding:8px 12px 13px; } .session-meta { display:none; } .welcome { margin-top:2vh; } .welcome-mark { width:40px; height:40px; margin-top:12px; font-size:20px; } .welcome h1 { margin:10px 0 6px; font-size:26px; } .welcome p { margin-bottom:14px; font-size:11px; line-height:1.55; } .suggestions { grid-template-columns:1fr; gap:7px; } .suggestion { min-height:0; padding:9px 10px; } .suggestion .suggestion-icon { float:left; margin:0 10px 0 0; } .welcome-foot { gap:8px; margin-top:10px; font-size:8px; } }
     body { font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace; background:var(--void); }
     .hud-grid,.hud-vignette,.hud-scanlines { position:fixed; inset:0; pointer-events:none; }
     .hud-grid { z-index:0; background-image:linear-gradient(rgba(80,200,255,.045) 1px,transparent 1px),linear-gradient(90deg,rgba(80,200,255,.045) 1px,transparent 1px); background-size:48px 48px; mask-image:radial-gradient(ellipse at center,#000 22%,transparent 80%); }
@@ -141,9 +181,9 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     .brand small { margin-top:4px; color:var(--dim); font-size:7px; letter-spacing:.22em; }
     .workspace-name { color:var(--muted); font:9px var(--mono); letter-spacing:.11em; }
     .live { padding-left:13px; border-left:1px solid var(--line); color:var(--muted); font:8px var(--mono); letter-spacing:.11em; text-transform:uppercase; }
-    .dot { background:var(--green); box-shadow:0 0 9px var(--green); }
-    .dot[data-state="reconnecting"] { background:var(--amber); box-shadow:0 0 9px var(--amber); }
-    .dot[data-state="offline"] { background:var(--red); box-shadow:0 0 9px var(--red); }
+    .dot { background:var(--color-success); box-shadow:0 0 9px var(--color-success); }
+    .dot[data-state="connecting"], .dot[data-state="reconnecting"] { background:var(--color-warning); box-shadow:0 0 9px var(--color-warning); }
+    .dot[data-state="offline"], .dot[data-state="disconnected"] { background:var(--color-error); box-shadow:0 0 9px var(--color-error); }
     .top-actions { gap:6px; }
     select,.btn { border-color:var(--line); border-radius:2px; background:rgba(4,16,27,.84); color:var(--text); font:8px var(--mono); letter-spacing:.08em; }
     select { max-width:142px; padding:8px 9px; }
@@ -266,7 +306,11 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     @keyframes blink { 50% { opacity:0; } }
     @keyframes equalize { from { transform:scaleY(.25); } to { transform:scaleY(1); } }
     @media(max-width:1050px) { .layout { grid-template-columns:210px minmax(350px,1fr); } .inspector { display:none; } }
-    @media(max-width:700px) { .app { grid-template-rows:50px minmax(0,1fr) 22px; gap:6px; padding:6px; } .topbar { min-height:0; padding:5px 8px; gap:7px; } .brand { min-width:0; } .brand small,.workspace-name,.live,#mode { display:none; } .brand-mark { width:29px; height:32px; } .brand-name { font-size:12px; } .top-actions { gap:4px; } .top-actions select { max-width:105px; padding:7px 5px; font-size:7px; } .top-actions .btn { padding:7px 6px; font-size:7px; } .layout { grid-template-columns:1fr; gap:0; } .sidebar,.inspector { display:none; } .center { min-height:0; } .session-head { padding:9px 11px; } .feed { padding:10px 11px; } .activity { margin:0 7px; grid-template-columns:23px minmax(0,1fr) auto; gap:6px; min-height:37px; } .activity-orb { width:21px; height:21px; } .activity-time { min-width:39px; } .activity-bars { display:none!important; } .welcome { margin-top:1vh; } .core-metrics { width:100%; margin-bottom:8px; } .core-metrics b { font-size:12px; } .zero-core { width:86px; margin-bottom:7px; } .welcome h1 { margin:6px 0; font-size:21px; } .welcome p { margin-bottom:9px; font-size:8px; line-height:1.45; } .suggestions { grid-template-columns:1fr; gap:4px; margin-top:8px; } .suggestion { min-height:0; padding:6px 8px; } .suggestion .suggestion-icon { display:inline-block; float:left; margin:0 7px 0 0; } .suggestion small { display:inline; margin-left:6px; } .welcome-foot { gap:6px; margin-top:7px; font-size:5px; } .composer-wrap { padding:5px 8px 8px; } .composer { padding:6px 7px; } .prompt { min-height:34px; } .composer-hint { font-size:5px; } .statusbar { padding:0 6px; gap:7px; } .statusbar>span:last-child { display:none; } .message { grid-template-columns:33px minmax(0,1fr); gap:6px; } .message-head { padding-right:5px; } .message-head span:last-child { font-size:5px; } }
+    @media(max-width:700px) { .app { grid-template-rows:50px minmax(0,1fr) 22px; gap:6px; padding:6px; } .topbar { min-height:0; padding:5px 8px; gap:7px; } .brand { min-width:0; } .brand small,.workspace-name,.live,#mode { display:none; } .brand-mark { width:29px; height:32px; } .brand-name { font-size:12px; } .top-actions { gap:4px; flex-wrap:wrap; justify-content:flex-end; } .top-actions select { max-width:105px; padding:7px 5px; font-size:7px; } .top-actions .btn { padding:7px 6px; font-size:7px; } #stop-speech-btn { padding:7px 6px; font-size:7px; } .layout { grid-template-columns:1fr; gap:0; } .inspector { display:none; } .sidebar { max-height:38vh; border-bottom:1px solid var(--line); overflow:auto; } .center { min-height:0; } .session-head { padding:9px 11px; } .feed { padding:10px 11px; } .activity { margin:0 7px; grid-template-columns:23px minmax(0,1fr) auto; gap:6px; min-height:37px; } .activity-orb { width:21px; height:21px; } .activity-time { min-width:39px; } .activity-bars { display:none!important; } .welcome { margin-top:1vh; } .core-metrics { width:100%; margin-bottom:8px; } .core-metrics b { font-size:12px; } .zero-core { width:86px; margin-bottom:7px; } .welcome h1 { margin:6px 0; font-size:21px; } .welcome p { margin-bottom:9px; font-size:8px; line-height:1.45; } .suggestions { grid-template-columns:1fr; gap:4px; margin-top:8px; } .suggestion { min-height:0; padding:6px 8px; } .suggestion .suggestion-icon { display:inline-block; float:left; margin:0 7px 0 0; } .suggestion small { display:inline; margin-left:6px; } .welcome-foot { gap:6px; margin-top:7px; font-size:5px; } .composer-wrap { padding:5px 8px 8px; } .composer { padding:6px 7px; } .prompt { min-height:34px; } .composer-hint { font-size:5px; } .statusbar { padding:0 6px; gap:7px; } .statusbar>span:last-child { display:none; } .message { grid-template-columns:33px minmax(0,1fr); gap:6px; } .message-head { padding-right:5px; } .message-head span:last-child { font-size:5px; } }
+    :focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+    .btn:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible, .suggestion:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+    .diff-toggle { margin-left:auto; padding:2px 6px; font:7px var(--mono); }
+    .diff-file-row { display:flex; align-items:center; gap:8px; }
     @media(prefers-reduced-motion:reduce) { *,*::before,*::after { animation-duration:.001ms!important; animation-iteration-count:1!important; transition-duration:.001ms!important; scroll-behavior:auto!important; } .hud-scanlines { display:none; } }
   </style>
 </head>
@@ -279,12 +323,13 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
       <div class="brand"><span class="brand-mark">✳</span><span>SYNTHCODE<small>AGENT WORKBENCH</small></span></div>
       <div class="workspace-name" id="workspace-name">WORKSPACE / loading</div>
       <div class="top-spacer"></div>
-      <div class="live"><span class="dot"></span><span id="connection">Connected</span></div>
+      <div class="live"><span class="dot" id="connection-dot" data-state="connecting"></span><button class="btn" id="reconnect-btn" style="padding:2px 6px;border:none;background:transparent;color:inherit;font:inherit;letter-spacing:inherit;text-transform:uppercase;cursor:pointer" title="Reconnect event stream">Connecting…</button></div>
       <div class="top-actions">
         <select id="provider" aria-label="Provider"><option value="ollama">Ollama</option><option value="llamacpp">llama.cpp</option><option value="vllm">vLLM</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option></select>
         <select id="mode" aria-label="Permission mode"><option value="ask">Ask before edits</option><option value="read-only">Read only</option><option value="auto-edit">Auto edit</option><option value="trusted">Trusted</option></select>
         <button class="btn" id="undo-btn" title="Undo last edit">↶ Undo</button>
-        <button class="btn stop" id="stop-btn">■ Stop</button>
+        <button class="btn" id="stop-speech-btn" title="Stop speech output">Stop speech</button>
+        <button class="btn stop" id="stop-btn" title="Cancel turn and stop speech">■ Stop</button>
       </div>
     </header>
     <main class="layout">
@@ -301,8 +346,30 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         <div>
           <div class="eyebrow">Voice output</div>
           <div class="voice-line">Selected voice &nbsp;<b id="voice-pill">Zoey</b></div>
-          <div style="display:flex;gap:6px;margin-top:8px"><button class="btn" id="audio-btn">Enable audio</button><button class="btn" id="mute-btn">Mute</button></div>
+          <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
+            <button class="btn" id="audio-btn">Enable audio</button>
+            <button class="btn" id="mute-btn">Mute</button>
+            <button class="btn" id="download-voice-btn">Download voice</button>
+          </div>
+          <div style="display:flex;gap:6px;margin-top:8px">
+            <input class="search" id="speak-text" placeholder="Text to speak..." style="margin:0;flex:1;min-width:0" />
+            <button class="btn" id="speak-btn">Speak</button>
+          </div>
+          <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
+            <button class="btn" id="start-listen-btn">Start listening</button>
+            <button class="btn" id="stop-listen-btn">Stop listening</button>
+          </div>
           <ul class="list" id="voices" style="margin-top:7px;max-height:105px;overflow:auto"></ul>
+        </div>
+        <div>
+          <div class="eyebrow">Session</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn" id="new-session-btn">New session</button>
+          </div>
+          <div style="display:flex;gap:6px;margin-top:8px">
+            <input class="search" id="session-id" placeholder="Session id..." style="margin:0;flex:1;min-width:0" />
+            <button class="btn" id="load-session-btn">Load</button>
+          </div>
         </div>
       </aside>
       <section class="center panel" id="center">
@@ -343,7 +410,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
             <div class="welcome-foot"><span>LOCAL WORKSPACE</span><span>REVIEWABLE EDITS</span><span>PERMISSION GATES</span></div>
           </div>
         </div>
-        <div class="composer-wrap"><div class="composer"><textarea class="prompt" id="prompt" rows="2" placeholder="Message Synthcode…"></textarea><div class="composer-bottom"><button class="icon-btn" id="voice-toggle" title="Enable voice output">♫</button><span class="composer-hint">Enter to send · Shift + Enter for a new line</span><button class="btn primary" id="send">Run task&nbsp; ↗</button></div></div></div>
+        <div class="composer-wrap"><div class="composer"><textarea class="prompt" id="prompt" rows="2" placeholder="Message Synthcode…"></textarea><div class="composer-bottom"><button class="icon-btn" id="voice-toggle" title="Enable voice output" aria-label="Toggle mute">♫</button><span class="composer-hint">Enter to send · Shift + Enter for a new line</span><button class="btn primary" id="send">Run task&nbsp; ↗</button></div></div></div>
       </section>
       <aside class="inspector panel">
         <div class="panel"><div class="panel-head"><span class="panel-title">Changes</span><span class="count" id="diff-count">0 FILES</span></div><div id="diff-files"><div class="diff-empty">Changes will appear here<br>as the agent works.</div></div></div>
@@ -351,7 +418,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         <div class="panel"><div class="panel-head"><span class="panel-title">Safety</span><span class="count">ENABLED</span></div><div class="voice-line">Workspace-scoped tools<br>Edits are reversible<br>Approvals required in Ask mode</div></div>
       </aside>
     </main>
-    <footer class="statusbar"><span class="status-live"><span class="dot" style="display:inline-block;width:5px;height:5px;margin-right:5px"></span><span id="status">Ready</span></span><span id="voice-status">Voice idle</span><span style="margin-left:auto">SYNTHCODE · LOCAL-FIRST AGENT</span></footer>
+    <footer class="statusbar"><span class="status-live"><span class="dot" id="status-dot" data-state="connecting" style="display:inline-block;width:5px;height:5px;margin-right:5px"></span><span id="status" data-state="connecting">Connecting…</span></span><span id="voice-status">Voice idle</span><span style="margin-left:auto">SYNTHCODE · LOCAL-FIRST AGENT</span></footer>
   </div>
   <script type="module">
     const TOKEN = "__SYNTHCODE_TOKEN__";
@@ -369,11 +436,26 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         headers: authHeaders(),
         body: JSON.stringify(payload)
       });
-      if (!response.ok) throw new Error(`Command failed (${response.status}): ${await response.text()}`);
-      return response.json();
+      const raw = await response.text();
+      let parsed = null;
+      try { parsed = raw ? JSON.parse(raw) : null; } catch (_) { /* non-JSON */ }
+      if (!response.ok) {
+        const msg = (parsed && typeof parsed.error === 'string' && parsed.error) || raw || `HTTP ${response.status}`;
+        throw new Error(msg);
+      }
+      return parsed ?? {};
+    };
+    const showError = (error) => {
+      const msg = error?.message || String(error);
+      addMessage('error', msg, 'Connection');
+      $('status').textContent = msg;
+      setActivity('error', 'RUN ERROR', 'command/event', msg);
     };
     const timeline = $('timeline');
-    const scrollFeed = () => { timeline.scrollTop = timeline.scrollHeight; };
+    const scrollFeed = () => {
+      const nearBottom = (timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight) < 80;
+      if (nearBottom) timeline.scrollTop = timeline.scrollHeight;
+    };
     let welcome = $('welcome');
     let lastAssistant = null;
     let pendingCallId = null;
@@ -424,18 +506,45 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
       $('metric-changes').textContent = String(diffMap.size).padStart(2, '0');
       const holder = $('diff-files'); holder.replaceChildren();
       if (!diffMap.size) {
-        const empty = document.createElement('div'); empty.className = 'diff-empty'; empty.innerHTML = 'Changes will appear here<br>as the agent works.'; holder.append(empty); return;
+        const empty = document.createElement('div'); empty.className = 'diff-empty'; empty.textContent = 'Changes will appear here as the agent works.'; holder.append(empty); return;
       }
       for (const [path, patch] of diffMap) {
-        const name = document.createElement('div'); name.className = 'diff-file'; name.textContent = '▸ ' + path; holder.append(name);
+        const row = document.createElement('div'); row.className = 'diff-file-row';
+        const name = document.createElement('div'); name.className = 'diff-file'; name.textContent = '▸ ' + path;
+        const toggle = document.createElement('button'); toggle.className = 'btn diff-toggle'; toggle.type = 'button'; toggle.textContent = 'Expand';
+        row.append(name, toggle);
+        holder.append(row);
         const code = document.createElement('pre'); code.className = 'diff-code';
-        for (const line of patch.split('\n')) {
+        code.style.maxHeight = '140px';
+        const lines = patch.split('\n');
+        const previewLines = lines.slice(0, 120);
+        for (const line of previewLines) {
           const span = document.createElement('span'); span.textContent = line + '\n';
           if (line.startsWith('+') && !line.startsWith('+++')) span.className = 'add';
           else if (line.startsWith('-') && !line.startsWith('---')) span.className = 'del';
           else if (line.startsWith('@@')) span.className = 'hunk';
           code.append(span);
         }
+        if (lines.length > previewLines.length) {
+          const more = document.createElement('span'); more.className = 'hunk'; more.textContent = `… ${lines.length - previewLines.length} more lines (expand to view)\n`; code.append(more);
+        }
+        let expanded = false;
+        toggle.onclick = () => {
+          expanded = !expanded;
+          toggle.textContent = expanded ? 'Collapse' : 'Expand';
+          code.style.maxHeight = expanded ? '60vh' : '140px';
+          if (expanded && code.dataset.full !== '1') {
+            code.replaceChildren();
+            for (const line of lines) {
+              const span = document.createElement('span'); span.textContent = line + '\n';
+              if (line.startsWith('+') && !line.startsWith('+++')) span.className = 'add';
+              else if (line.startsWith('-') && !line.startsWith('---')) span.className = 'del';
+              else if (line.startsWith('@@')) span.className = 'hunk';
+              code.append(span);
+            }
+            code.dataset.full = '1';
+          }
+        };
         holder.append(code);
       }
     };
@@ -450,26 +559,74 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         const role = document.createElement('span'); role.textContent = agent.role;
         const status = document.createElement('span'); status.className = 'agent-status'; status.textContent = agent.status;
         const detail = document.createElement('div'); detail.className = 'agent-detail'; detail.textContent = agent.summary;
-        top.append(role, status); row.append(top, detail); holder.append(row);
+        top.append(role, status);
+        row.append(top, detail);
+        if (!['stopped', 'completed', 'failed'].includes(String(agent.status).toLowerCase())) {
+          const actions = document.createElement('div'); actions.style.marginTop = '6px';
+          const stopBtn = document.createElement('button'); stopBtn.className = 'btn stop'; stopBtn.textContent = 'Stop';
+          stopBtn.onclick = () => sendCmd({ type: 'stop_subagent', subagent_id: agent.subagent_id }).catch(showError);
+          actions.append(stopBtn);
+          row.append(actions);
+        }
+        holder.append(row);
       }
     };
-    const health = await fetch(withToken('/api/health')).then(r => { if (!r.ok) throw new Error('Unable to connect to the local harness'); return r.json(); });
-    $('provider').value = health.provider;
-    $('session-sub').textContent = `${health.provider} · ${health.model}`;
-    $('model-pill').textContent = health.model || 'MODEL READY';
-    $('voice-pill').textContent = health.default_voice;
+    const applyHealth = (health) => {
+      if (health.provider) $('provider').value = health.provider;
+      if (health.mode) $('mode').value = health.mode;
+      $('session-sub').textContent = `${health.provider || 'provider'} · ${health.model || 'model'}`;
+      $('model-pill').textContent = health.model || 'MODEL READY';
+      $('voice-pill').textContent = health.default_voice || $('voice-pill').textContent;
+      const modeOpt = $('mode').selectedOptions[0];
+      $('mode-pill').textContent = modeOpt ? modeOpt.text.toUpperCase() : String(health.mode || 'ask').toUpperCase();
+    };
+    const syncHealth = async () => {
+      const r = await fetch(withToken('/api/health'));
+      if (!r.ok) throw new Error(`Unable to refresh health (HTTP ${r.status})`);
+      const health = await r.json();
+      applyHealth(health);
+      return health;
+    };
+    let health = { provider: $('provider').value, mode: $('mode').value, model: '', default_voice: 'Zoey' };
+    try { health = await syncHealth(); } catch (error) { showError(error); }
     $('workspace-name').textContent = `WORKSPACE / ${location.hostname === '127.0.0.1' ? 'LOCAL SESSION' : location.hostname}`;
     $('project-path').textContent = 'LOCAL WORKSPACE';
-    $('mode-pill').textContent = $('mode').selectedOptions[0].text.toUpperCase();
-    $('provider').onchange = (e) => sendCmd({ type: 'set_provider', provider_id: e.target.value, model: null }).catch(showError);
-    $('mode').onchange = (e) => {
-      $('mode-pill').textContent = e.target.selectedOptions[0].text.toUpperCase();
-      sendCmd({ type: 'set_mode', mode: e.target.value }).catch(showError);
+    $('provider').onchange = async (e) => {
+      const previous = health.provider;
+      try {
+        await sendCmd({ type: 'set_provider', provider_id: e.target.value, model: null });
+        await syncHealth();
+      } catch (error) {
+        try { await syncHealth(); } catch (_) { $('provider').value = previous; }
+        showError(error);
+      }
+    };
+    $('mode').onchange = async (e) => {
+      const previous = health.mode || 'ask';
+      try {
+        await sendCmd({ type: 'set_mode', mode: e.target.value });
+        await syncHealth();
+      } catch (error) {
+        try { await syncHealth(); } catch (_) { $('mode').value = previous; $('mode-pill').textContent = ($('mode').selectedOptions[0]?.text || previous).toUpperCase(); }
+        showError(error);
+      }
     };
     $('undo-btn').onclick = () => sendCmd({ type: 'undo', scope: 'last-edit' }).catch(showError);
-    $('stop-btn').onclick = () => Promise.all([sendCmd({ type: 'cancel_turn' }), sendCmd({ type: 'stop_speech' })]).catch(showError);
-    const showError = (error) => addMessage('error', error.message || String(error), 'Connection');
-    const files = await fetch(withToken('/api/files')).then(r => r.json());
+    $('stop-speech-btn').onclick = () => sendCmd({ type: 'stop_speech' }).catch(showError);
+    $('stop-btn').onclick = () => {
+      $('status').textContent = 'Stopping…';
+      Promise.allSettled([sendCmd({ type: 'cancel_turn' }), sendCmd({ type: 'stop_speech' })]).then((results) => {
+        const failed = results.find(r => r.status === 'rejected');
+        if (failed) showError(failed.reason);
+      });
+    };
+
+    let files = [];
+    try {
+      const r = await fetch(withToken('/api/files'));
+      if (!r.ok) throw new Error(`Unable to load files (HTTP ${r.status})`);
+      files = await r.json();
+    } catch (error) { showError(error); files = []; }
     $('metric-files').textContent = files.length > 999 ? '999+' : String(files.length);
     $('project-path').textContent = `LOCAL · ${files.length} FILES`;
     const renderFiles = (query = '') => {
@@ -482,13 +639,39 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     };
     renderFiles();
     $('file-search').oninput = (e) => renderFiles(e.target.value);
-    const voices = await fetch(withToken('/api/voices')).then(r => r.json());
+    let selectedVoiceId = (health && health.default_voice) || 'Zoey';
+    let voices = [];
+    try {
+      const r = await fetch(withToken('/api/voices'));
+      if (!r.ok) throw new Error(`Unable to load voices (HTTP ${r.status})`);
+      voices = await r.json();
+    } catch (error) { showError(error); voices = []; }
     $('metric-voices').textContent = voices.length > 99 ? '99+' : String(voices.length);
     for (const voice of voices) {
       const li = document.createElement('li'); li.textContent = `${voice.id} · ${voice.group}`;
-      li.onclick = () => sendCmd({ type: 'select_voice', voice_id: voice.id }).then(() => { $('voice-pill').textContent = voice.id; }).catch(showError);
+      li.onclick = async () => {
+        try {
+          await sendCmd({ type: 'select_voice', voice_id: voice.id });
+          selectedVoiceId = voice.id;
+          $('voice-pill').textContent = voice.id;
+        } catch (error) { showError(error); }
+      };
       $('voices').append(li);
     }
+    $('download-voice-btn').onclick = () => sendCmd({ type: 'download_voice', voice_id: selectedVoiceId }).catch(showError);
+    $('speak-btn').onclick = () => {
+      const text = $('speak-text').value.trim();
+      if (!text) return;
+      sendCmd({ type: 'speak_text', text }).catch(showError);
+    };
+    $('start-listen-btn').onclick = () => sendCmd({ type: 'start_listening' }).catch(showError);
+    $('stop-listen-btn').onclick = () => sendCmd({ type: 'stop_listening' }).catch(showError);
+    $('new-session-btn').onclick = () => sendCmd({ type: 'new_session' }).catch(showError);
+    $('load-session-btn').onclick = () => {
+      const sessionId = $('session-id').value.trim();
+      if (!sessionId) return;
+      sendCmd({ type: 'load_session', session_id: sessionId }).catch(showError);
+    };
     $('project-title').textContent = location.pathname === '/' ? 'Workspace' : decodeURIComponent(location.pathname.slice(1));
     const approvalBox = $('approval');
     const decide = (decision) => {
@@ -498,15 +681,35 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     $('approve-once').onclick = () => decide({ kind: 'allow_once' });
     $('approve-session').onclick = () => decide({ kind: 'allow_session' });
     $('approve-deny').onclick = () => decide({ kind: 'deny', reason: 'Denied in WebUI' });
-    const es = new EventSource(withToken('/api/events'));
-    const connectionDots = document.querySelectorAll('.dot');
+    let es = null;
     const setConnection = (state, label) => {
-      $('connection').textContent = label;
-      connectionDots.forEach(dot => { dot.dataset.state = state; });
+      const btn = $('reconnect-btn');
+      if (btn) btn.textContent = label;
+      for (const id of ['connection-dot','status-dot']) { const d=$(id); if (d) d.dataset.state = state; }
+      if (label === 'Connected' && $('status').textContent === 'Connecting…') $('status').textContent = 'Ready';
+      if (state === 'disconnected' || state === 'reconnecting') $('status').textContent = label === 'Disconnected' ? 'Disconnected — click connection to retry' : 'Reconnecting…';
     };
-    es.onopen = () => setConnection('online', 'Connected');
-    es.onerror = () => setConnection('reconnecting', 'Reconnecting');
-    es.onmessage = (ev) => {
+    const connectEvents = () => {
+      if (es) { try { es.close(); } catch (_) {} }
+      setConnection('connecting', 'Connecting…');
+      es = new EventSource(withToken('/api/events'));
+      es.onopen = () => {
+        const wasDisconnected = ['Connecting…','Reconnecting…','Disconnected — click connection to retry','Disconnected — retrying…'].includes($('status').textContent);
+        setConnection('online', 'Connected');
+        if (wasDisconnected) $('status').textContent = 'Ready';
+        syncHealth().catch(() => {});
+      };
+      es.onerror = () => {
+        const closed = !es || es.readyState === EventSource.CLOSED;
+        setConnection(closed ? 'disconnected' : 'reconnecting', closed ? 'Disconnected' : 'Reconnecting…');
+        if (closed) {
+          $('status').textContent = 'Disconnected — retrying…';
+          setTimeout(connectEvents, 1500);
+        }
+      };
+        es.onmessage = onSseMessage;
+    };
+    const onSseMessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'token_delta') {
@@ -537,10 +740,19 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         } else if (msg.type === 'subagent_event') {
           agentMap.set(msg.subagent_id, msg); updateAgents();
         } else if (msg.type === 'voice_state') {
-          if (msg.voice_id) $('voice-pill').textContent = msg.voice_id;
+          if (msg.voice_id) { $('voice-pill').textContent = msg.voice_id; selectedVoiceId = msg.voice_id; }
           $('voice-status').textContent = `Voice ${msg.status}`;
+          if (msg.status === 'speaking' || msg.status === 'synthesizing' || msg.status === 'downloading') {
+            voiceEnabled = true;
+          }
+          syncVoiceUi();
         } else if (msg.type === 'stt_state') {
-          $('voice-status').textContent = `Microphone ${msg.status}`;
+          // partial_text is provisional only; final_text is authoritative.
+          if (msg.partial_text && !msg.final_text) {
+            $('voice-status').textContent = `Microphone ${msg.status} · partial: ${msg.partial_text}`;
+          } else {
+            $('voice-status').textContent = `Microphone ${msg.status}`;
+          }
           if (msg.final_text) $('prompt').value += ($('prompt').value ? ' ' : '') + msg.final_text;
         } else if (msg.type === 'turn_finished') {
           $('status').textContent = `${msg.stats.tool_calls} tool calls · ${msg.stats.duration_ms} ms`;
@@ -553,30 +765,100 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
           addMessage('error', msg.message, 'Harness error'); $('status').textContent = 'An error occurred';
           clearInterval(activityClock); activityClock = null;
           setActivity('error', 'RUN ERROR', 'harness event', msg.message);
+          syncHealth().catch(() => {});
         }
       } catch (error) { showError(error); }
     };
-    let audioPolling = false;
+    $('reconnect-btn').onclick = () => connectEvents();
+    connectEvents();
+    let audioStreamActive = false;
+    let audioAbort = null;
+    let audioCarry = new Uint8Array(0);
+    let audioNextStart = 0;
+    const playPcmBytes = (bytes) => {
+      if (!audioCtx || bytes.byteLength < 2) return;
+      const merged = new Uint8Array(audioCarry.length + bytes.byteLength);
+      merged.set(audioCarry, 0);
+      merged.set(bytes, audioCarry.length);
+      const even = merged.byteLength - (merged.byteLength % 2);
+      audioCarry = merged.slice(even);
+      if (even < 2 || muted) return;
+      const pcm = new Int16Array(merged.buffer, merged.byteOffset, even / 2);
+      const audio = audioCtx.createBuffer(1, pcm.length, 24000);
+      const samples = audio.getChannelData(0);
+      for (let i = 0; i < pcm.length; i++) samples[i] = pcm[i] / 32768;
+      const source = audioCtx.createBufferSource();
+      source.buffer = audio;
+      source.connect(audioCtx.destination);
+      const startAt = Math.max(audioCtx.currentTime, audioNextStart);
+      source.start(startAt);
+      audioNextStart = startAt + audio.duration;
+    };
+    const stopAudioStream = () => {
+      audioStreamActive = false;
+      if (audioAbort) { try { audioAbort.abort(); } catch (_) {} audioAbort = null; }
+    };
+    const startAudioStream = async () => {
+      if (audioAbort) return; // already in flight
+      audioStreamActive = true;
+      while (audioStreamActive) {
+        try {
+          audioAbort = new AbortController();
+          const response = await fetch(withToken('/api/audio/stream'), { signal: audioAbort.signal });
+          if (!response.ok || !response.body) throw new Error(`Audio stream failed (${response.status})`);
+          const reader = response.body.getReader();
+          while (audioStreamActive) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength) playPcmBytes(value);
+          }
+        } catch (error) {
+          if (!audioStreamActive) break;
+          if (error && error.name === 'AbortError') break;
+          $('status').textContent = 'Audio stream reconnecting…';
+          await new Promise(resolve => setTimeout(resolve, 500));
+        } finally {
+          // loop will recreate abort controller if still active
+        }
+      }
+      audioAbort = null;
+    };
     $('audio-btn').onclick = async () => {
       try {
         audioCtx ||= new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
         await audioCtx.resume();
-        $('audio-btn').textContent = 'Audio enabled';
-        if (audioPolling) return; audioPolling = true;
-        while (audioPolling) {
-          const buf = await fetch(withToken('/api/audio/stream')).then(r => r.arrayBuffer());
-          if (buf.byteLength >= 2 && !muted) {
-            const pcm = new Int16Array(buf); const audio = audioCtx.createBuffer(1, pcm.length, 24000);
-            const samples = audio.getChannelData(0);
-            for (let i = 0; i < pcm.length; i++) samples[i] = pcm[i] / 32768;
-            const source = audioCtx.createBufferSource(); source.buffer = audio; source.connect(audioCtx.destination); source.start();
-          }
-          await new Promise(resolve => setTimeout(resolve, 120));
-        }
+        voiceEnabled = true;
+        syncVoiceUi();
+        try { await sendCmd({ type: 'set_voice', enabled: true, voice_id: selectedVoiceId, muted, rate: null }); }
+        catch (error) { showError(error); }
+        if (!audioStreamActive) startAudioStream();
       } catch (error) { showError(error); }
     };
-    $('mute-btn').onclick = () => { muted = !muted; $('mute-btn').textContent = muted ? 'Unmute' : 'Mute'; };
-    $('voice-toggle').onclick = () => { muted = !muted; $('mute-btn').textContent = muted ? 'Unmute' : 'Mute'; };
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (audioStreamActive) stopAudioStream();
+      } else if (voiceEnabled && !audioStreamActive) {
+        startAudioStream();
+      }
+    });
+    let voiceEnabled = false;
+    const syncVoiceUi = () => {
+      $('mute-btn').textContent = muted ? 'Unmute' : 'Mute';
+      $('audio-btn').textContent = voiceEnabled ? 'Audio enabled' : 'Enable audio';
+    };
+    $('mute-btn').onclick = async () => {
+      const prev = muted;
+      muted = !muted;
+      syncVoiceUi();
+      try {
+        await sendCmd({ type: 'set_voice', enabled: voiceEnabled, voice_id: selectedVoiceId, muted, rate: null });
+      } catch (error) {
+        muted = prev;
+        syncVoiceUi();
+        showError(error);
+      }
+    };
+    $('voice-toggle').onclick = () => $('mute-btn').click();
     const submit = async () => {
       const input = $('prompt'); const text = input.value.trim();
       if (!text) return;
@@ -598,6 +880,7 @@ pub struct HealthPayload {
     pub status: &'static str,
     pub provider: String,
     pub model: String,
+    pub mode: String,
     pub default_voice: String,
     pub stt_model: String,
     pub voice_count: usize,
@@ -637,6 +920,7 @@ impl EventHub {
             while guard.audio_pcm.len() > 24_000 * 5 {
                 guard.audio_pcm.pop_front();
             }
+            cvar.notify_all();
             // Do not duplicate large raw PCM arrays into the JSON SSE stream.
             return;
         }
@@ -709,6 +993,22 @@ impl EventHub {
         bytes
     }
 
+    pub fn wait_pcm_le_bytes(&self, timeout: Duration) -> Vec<u8> {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = lock.lock().expect("event hub poisoned");
+        if guard.audio_pcm.is_empty() {
+            let (g, _) = cvar
+                .wait_timeout(guard, timeout)
+                .expect("event hub poisoned");
+            guard = g;
+        }
+        let mut bytes = Vec::with_capacity(guard.audio_pcm.len() * 2);
+        while let Some(sample) = guard.audio_pcm.pop_front() {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        bytes
+    }
+
     pub fn flush_audio(&self) {
         let (lock, _) = &*self.inner;
         lock.lock().expect("event hub poisoned").audio_pcm.clear();
@@ -743,8 +1043,41 @@ impl Read for SseStreamReader {
     }
 }
 
+/// Streaming `Read` adapter that keeps `GET /api/audio/stream` open and emits PCM16 LE chunks.
+struct AudioStreamReader {
+    hub: EventHub,
+    pending: Vec<u8>,
+    offset: usize,
+}
+
+impl Read for AudioStreamReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.offset >= self.pending.len() {
+            loop {
+                let chunk = self.hub.wait_pcm_le_bytes(Duration::from_secs(15));
+                if !chunk.is_empty() {
+                    self.pending = chunk;
+                    self.offset = 0;
+                    break;
+                }
+                // No audio available; keep waiting so the connection stays open.
+            }
+        }
+        let n = (self.pending.len() - self.offset).min(buf.len());
+        buf[..n].copy_from_slice(&self.pending[self.offset..self.offset + n]);
+        self.offset += n;
+        Ok(n)
+    }
+}
+
 pub fn health_payload(cfg: &Config) -> HealthPayload {
     let resolved = cfg.resolve_provider(None, None).ok();
+    let mode = match cfg.permission_mode {
+        synthcode_config::PermissionMode::ReadOnly => "read-only",
+        synthcode_config::PermissionMode::Ask => "ask",
+        synthcode_config::PermissionMode::AutoEdit => "auto-edit",
+        synthcode_config::PermissionMode::Trusted => "trusted",
+    };
     HealthPayload {
         status: "ok",
         provider: resolved
@@ -752,6 +1085,7 @@ pub fn health_payload(cfg: &Config) -> HealthPayload {
             .map(|r| r.id.clone())
             .unwrap_or_else(|| cfg.provider.default.clone()),
         model: resolved.map(|r| r.model).unwrap_or_default(),
+        mode: mode.to_string(),
         default_voice: cfg.voice.default_voice.clone(),
         stt_model: cfg.voice.stt_model.clone(),
         voice_count: catalog::builtin_voices().len(),
@@ -986,15 +1320,34 @@ pub fn serve_blocking(
                     });
             }
             ("GET", "/api/audio/stream") => {
-                let pcm = hub.drain_pcm_le_bytes();
-                let resp = tiny_http::Response::from_data(pcm).with_header(
-                    tiny_http::Header::from_bytes(
-                        &b"Content-Type"[..],
-                        &b"audio/L16; rate=24000; channels=1"[..],
-                    )
-                    .unwrap(),
-                );
-                let _ = req.respond(resp);
+                let reader = AudioStreamReader {
+                    hub: hub.clone(),
+                    pending: Vec::new(),
+                    offset: 0,
+                };
+                let _ = std::thread::Builder::new()
+                    .name("synthcode-audio-client".to_string())
+                    .spawn(move || {
+                        let resp = tiny_http::Response::new(
+                            tiny_http::StatusCode(200),
+                            vec![
+                                tiny_http::Header::from_bytes(
+                                    &b"Content-Type"[..],
+                                    &b"audio/L16; rate=24000; channels=1"[..],
+                                )
+                                .unwrap(),
+                                tiny_http::Header::from_bytes(
+                                    &b"Cache-Control"[..],
+                                    &b"no-cache"[..],
+                                )
+                                .unwrap(),
+                            ],
+                            reader,
+                            None,
+                            None,
+                        );
+                        let _ = req.respond(resp);
+                    });
             }
             ("GET", "/api/voices") => {
                 let resp = tiny_http::Response::from_string(voices_json.clone()).with_header(
@@ -1103,5 +1456,104 @@ mod tests {
         assert!(is_loopback_origin("http://localhost:7878"));
         assert!(!is_loopback_origin("http://localhost.evil.com"));
         assert!(!is_loopback_origin("http://127.0.0.1.evil.com"));
+    }
+
+    #[test]
+    fn event_hub_broadcasts_to_two_clients_without_stealing() {
+        let hub = EventHub::new();
+        hub.push_event(HarnessEvent::TurnStarted { turn_id: 1 });
+        hub.push_event(HarnessEvent::TokenDelta {
+            turn_id: 1,
+            text: "hello".into(),
+        });
+
+        let mut c1 = 0u64;
+        let mut c2 = 0u64;
+        let s1 = hub.read_sse_from(&mut c1);
+        let s2 = hub.read_sse_from(&mut c2);
+
+        assert!(s1.contains("turn_started"));
+        assert!(s1.contains("token_delta"));
+        assert!(s2.contains("turn_started"));
+        assert!(s2.contains("token_delta"));
+        // Neither read steals from the other; cursors advanced independently.
+        assert!(hub.read_sse_from(&mut c1).is_empty());
+        assert!(hub.read_sse_from(&mut c2).is_empty());
+
+        // New event is seen by both from their own cursor.
+        hub.push_event(HarnessEvent::TurnFinished {
+            turn_id: 1,
+            summary: "done".into(),
+            stats: synthcode_channels::TurnStats::default(),
+        });
+        let n1 = hub.read_sse_from(&mut c1);
+        let n2 = hub.read_sse_from(&mut c2);
+        assert!(n1.contains("turn_finished"));
+        assert!(n2.contains("turn_finished"));
+    }
+
+    #[test]
+    fn sse_frames_include_ids_and_last_event_id_replay_skips_delivered() {
+        let hub = EventHub::new();
+        hub.push_event(HarnessEvent::TurnStarted { turn_id: 7 });
+        hub.push_event(HarnessEvent::TokenDelta {
+            turn_id: 7,
+            text: "x".into(),
+        });
+
+        let mut cursor = 0u64;
+        let first = hub.read_sse_from(&mut cursor);
+        assert!(first.contains("id: 0\n"));
+        assert!(first.contains("id: 1\n"));
+        assert!(first.contains("data: {"));
+
+        // Simulate Last-Event-ID: 0 from the client -> server resumes at 1.
+        let mut resume_cursor = 0u64 + 1;
+        let replay = hub.read_sse_from(&mut resume_cursor);
+        assert!(!replay.contains("turn_started"));
+        assert!(replay.contains("token_delta"));
+        assert!(replay.contains("id: 1\n"));
+
+        // Already delivered; nothing more.
+        assert!(hub.read_sse_from(&mut resume_cursor).is_empty());
+    }
+
+    #[test]
+    fn audio_chunk_not_in_sse_but_available_for_audio_stream() {
+        let hub = EventHub::new();
+        hub.push_event(HarnessEvent::AudioChunk {
+            seq: 42,
+            sample_rate: 24_000,
+            pcm_i16: vec![100, -100, 200],
+        });
+        hub.push_event(HarnessEvent::TokenDelta {
+            turn_id: 1,
+            text: "after".into(),
+        });
+
+        let mut cursor = 0u64;
+        let sse = hub.read_sse_from(&mut cursor);
+        assert!(!sse.contains("audio_chunk"));
+        assert!(!sse.contains("pcm_i16"));
+        assert!(sse.contains("token_delta"));
+
+        let pcm = hub.drain_pcm_le_bytes();
+        assert_eq!(pcm.len(), 6);
+        assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 100);
+        assert_eq!(i16::from_le_bytes([pcm[2], pcm[3]]), -100);
+        assert_eq!(i16::from_le_bytes([pcm[4], pcm[5]]), 200);
+    }
+
+    #[test]
+    fn health_payload_reflects_configured_provider_and_model() {
+        let mut cfg = Config::default();
+        cfg.provider.default = "openai".to_string();
+        cfg.provider.openai.model = "gpt-test-model".to_string();
+
+        let h = health_payload(&cfg);
+        assert_eq!(h.status, "ok");
+        assert_eq!(h.provider, "openai");
+        assert_eq!(h.model, "gpt-test-model");
+        assert_eq!(h.mode, "ask");
     }
 }
