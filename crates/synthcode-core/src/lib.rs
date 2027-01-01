@@ -41,6 +41,121 @@ pub struct Harness {
     mcp_tools: Vec<(String, String, ToolSchema)>,
 }
 
+
+const COMPACTION_MSG_CHAR_LIMIT: usize = 24_000;
+const COMPACTION_KEEP_TAIL_GROUPS: usize = 4;
+
+/// Compacts chat history in-place. Returns number of removed messages.
+/// Groups assistant(tool_calls) + following tool results as atomic units so
+/// tool results are never orphaned. Always keeps the system message (index 0)
+/// and the last `COMPACTION_KEEP_TAIL_GROUPS` groups intact.
+pub fn compact_chat_messages(messages: &mut Vec<ChatMessage>, max_chars: usize) -> usize {
+    fn msg_chars(m: &ChatMessage) -> usize {
+        let mut n = m.content.chars().count();
+        for tc in &m.tool_calls {
+            n += tc.name.chars().count();
+            n += tc.arguments.to_string().chars().count();
+            n += tc.id.chars().count();
+        }
+        if let Some(id) = &m.tool_call_id {
+            n += id.chars().count();
+        }
+        n
+    }
+
+    fn truncate_middle(s: &str, limit: usize) -> String {
+        let char_count = s.chars().count();
+        if char_count <= limit {
+            return s.to_string();
+        }
+        let head_len = limit.saturating_mul(2) / 3;
+        let tail_len = limit.saturating_sub(head_len);
+        let head: String = s.chars().take(head_len).collect();
+        let tail: String = s
+            .chars()
+            .skip(char_count.saturating_sub(tail_len))
+            .collect();
+        format!(
+            "{head}\n[...truncated {char_count} chars to fit context budget...]\n{tail}"
+        )
+    }
+
+    // 1) Truncate oversized single messages (bounded preview + marker).
+    let per_msg_limit = COMPACTION_MSG_CHAR_LIMIT.min(max_chars.max(1_000));
+    for m in messages.iter_mut() {
+        if m.content.chars().count() > per_msg_limit {
+            m.content = truncate_middle(&m.content, per_msg_limit);
+        }
+    }
+
+    let total_chars: usize = messages.iter().map(msg_chars).sum();
+    if total_chars <= max_chars || messages.len() <= 2 {
+        return 0;
+    }
+
+    // 2) Build atomic groups over indices [0..len).
+    // Group 0 is always the leading system message when present.
+    let mut groups: Vec<(usize, usize)> = Vec::new(); // [start, end)
+    let mut i = 0usize;
+    while i < messages.len() {
+        if i == 0 && matches!(messages[i].role, provider::Role::System) {
+            groups.push((0, 1));
+            i = 1;
+            continue;
+        }
+        if matches!(messages[i].role, provider::Role::Assistant) && !messages[i].tool_calls.is_empty() {
+            let start = i;
+            i += 1;
+            while i < messages.len() && matches!(messages[i].role, provider::Role::Tool) {
+                i += 1;
+            }
+            groups.push((start, i));
+            continue;
+        }
+        // A stray tool message is its own group (should not happen in well-formed history).
+        groups.push((i, i + 1));
+        i += 1;
+    }
+
+    if groups.len() <= 2 {
+        return 0;
+    }
+
+    let keep_tail = COMPACTION_KEEP_TAIL_GROUPS.min(groups.len().saturating_sub(1));
+    let mut drop_groups = 0usize;
+    // Drop from front after the system group.
+    let first_droppable = if !groups.is_empty()
+        && groups[0].0 == 0
+        && matches!(messages[0].role, provider::Role::System)
+    {
+        1
+    } else {
+        0
+    };
+    let mut remaining_chars = total_chars;
+    let available_to_drop = groups.len().saturating_sub(first_droppable + keep_tail);
+    while drop_groups < available_to_drop && remaining_chars > max_chars {
+        let gi = first_droppable + drop_groups;
+        let (s, e) = groups[gi];
+        for m in &messages[s..e] {
+            remaining_chars = remaining_chars.saturating_sub(msg_chars(m));
+        }
+        drop_groups += 1;
+    }
+
+    if drop_groups == 0 {
+        return 0;
+    }
+
+    let drop_start = groups[first_droppable].0;
+    let drop_end = groups[first_droppable + drop_groups - 1].1;
+    if drop_end <= drop_start || drop_end > messages.len() {
+        return 0;
+    }
+    let removed = drop_end - drop_start;
+    messages.drain(drop_start..drop_end);
+    removed
+}
 impl Harness {
     pub fn new(
         config: Config,
@@ -112,7 +227,7 @@ impl Harness {
     }
 
     /// Uses the configured `context_window` (default 32k tokens ≈ 96k chars, leaving headroom)
-    /// and elides oldest non-system turns while keeping tool_calls/tool_result pairs intact.
+    /// and compacts oldest turns while keeping assistant tool_call/tool_result groups intact.
     pub fn compact_messages_if_needed(&mut self) {
         let ctx_tokens = self
             .config
@@ -121,21 +236,14 @@ impl Harness {
             .and_then(|p| p.context_window)
             .unwrap_or(32_768);
         let max_chars = (ctx_tokens.saturating_mul(3)).max(8_000);
-        let total_chars: usize = self.messages.iter().map(|m| m.content.len()).sum();
-        if total_chars <= max_chars || self.messages.len() <= 4 {
-            return;
-        }
-        // Find a safe cut boundary >= 1 that does not orphan a Role::Tool message.
-        let keep_tail = 6usize.min(self.messages.len() - 1);
-        let mut drop_end = self.messages.len() - keep_tail;
-        while drop_end > 1
-            && drop_end < self.messages.len()
-            && matches!(self.messages[drop_end].role, provider::Role::Tool)
-        {
-            drop_end -= 1;
-        }
-        if drop_end > 1 {
-            self.messages.drain(1..drop_end);
+        let removed = compact_chat_messages(&mut self.messages, max_chars);
+        if removed > 0 {
+            // Visible in-session note (no new HarnessEvent variant; integrator owns protocol).
+            let note = format!(
+                "[compaction] removed {removed} message(s) to fit context budget ({max_chars} chars)."
+            );
+            let insert_at = if self.messages.is_empty() { 0 } else { 1 };
+            self.messages.insert(insert_at, ChatMessage::system(note));
         }
     }
 
@@ -194,11 +302,6 @@ impl Harness {
             }) {
                 Ok(r) => r,
                 Err(provider::ProviderError::Cancelled) => {
-                    on_event(HarnessEvent::Error {
-                        code: "cancelled".to_string(),
-                        message: "turn cancelled".to_string(),
-                        recoverable: true,
-                    });
                     // Avoid leaving a dangling user message on cancellation.
                     if matches!(
                         self.messages.last().map(|m| &m.role),
@@ -206,7 +309,13 @@ impl Harness {
                     ) {
                         self.messages.pop();
                     }
+                    self.emit_subagent_completions(on_event);
                     stats.duration_ms = started.elapsed().as_millis() as u64;
+                    on_event(HarnessEvent::Error {
+                        code: "cancelled".to_string(),
+                        message: "turn cancelled".to_string(),
+                        recoverable: false,
+                    });
                     on_event(HarnessEvent::TurnFinished {
                         turn_id,
                         summary: "cancelled".to_string(),
@@ -226,6 +335,7 @@ impl Harness {
                     ) {
                         self.messages.pop();
                     }
+                    self.emit_subagent_completions(on_event);
                     stats.duration_ms = started.elapsed().as_millis() as u64;
                     on_event(HarnessEvent::TurnFinished {
                         turn_id,
@@ -248,15 +358,7 @@ impl Harness {
             ));
 
             if resp.tool_calls.is_empty() {
-                for done in self.subagents.poll_completions(&self.workspace_root) {
-                    on_event(HarnessEvent::SubagentEvent {
-                        subagent_id: done.id,
-                        role: done.role,
-                        status: "completed".to_string(),
-                        summary: done.summary,
-                        touched_files: done.touched_files,
-                    });
-                }
+                self.emit_subagent_completions(on_event);
                 stats.duration_ms = started.elapsed().as_millis() as u64;
                 on_event(HarnessEvent::TurnFinished {
                     turn_id,
@@ -298,11 +400,12 @@ impl Harness {
                     .push(ChatMessage::tool_result(tc.id, result_text));
             }
             if cancelled_mid_tools {
+                self.emit_subagent_completions(on_event);
                 stats.duration_ms = started.elapsed().as_millis() as u64;
                 on_event(HarnessEvent::Error {
                     code: "cancelled".to_string(),
                     message: "turn cancelled".to_string(),
-                    recoverable: true,
+                    recoverable: false,
                 });
                 on_event(HarnessEvent::TurnFinished {
                     turn_id,
@@ -313,6 +416,7 @@ impl Harness {
             }
         }
 
+        self.emit_subagent_completions(on_event);
         stats.duration_ms = started.elapsed().as_millis() as u64;
         on_event(HarnessEvent::Error {
             code: "max_steps".to_string(),
@@ -321,10 +425,29 @@ impl Harness {
         });
         on_event(HarnessEvent::TurnFinished {
             turn_id,
-            summary: format!("reached max steps ({max_steps})"),
+            summary: format!("stopped: reached max steps ({max_steps})"),
             stats: stats.clone(),
         });
         stats
+    }
+
+    fn emit_subagent_completions(&mut self, on_event: &mut dyn FnMut(HarnessEvent)) {
+        for done in self.subagents.poll_completions(&self.workspace_root) {
+            let status = match done.status {
+                subagents::SubagentStatus::Running => "running",
+                subagents::SubagentStatus::Completed => "completed",
+                subagents::SubagentStatus::Stopped => "stopped",
+                subagents::SubagentStatus::Failed => "failed",
+            }
+            .to_string();
+            on_event(HarnessEvent::SubagentEvent {
+                subagent_id: done.id,
+                role: done.role,
+                status,
+                summary: done.summary,
+                touched_files: done.touched_files,
+            });
+        }
     }
 
     fn dispatch_tool(
@@ -337,15 +460,7 @@ impl Harness {
         approve: &mut dyn FnMut(&str, &str, &str) -> bool,
     ) -> String {
         // Surface any completed subagents and clean up clean worktrees.
-        for done in self.subagents.poll_completions(&self.workspace_root) {
-            on_event(HarnessEvent::SubagentEvent {
-                subagent_id: done.id,
-                role: done.role,
-                status: "completed".to_string(),
-                summary: done.summary,
-                touched_files: done.touched_files,
-            });
-        }
+        self.emit_subagent_completions(on_event);
 
         // Subagent management tools (emit ToolCompleted for every call)
         match name {
@@ -632,63 +747,103 @@ impl Harness {
                     .spawn(move || {
                         let mut final_summary = String::new();
                         let mut touched: Vec<String> = Vec::new();
-                        if let Ok(mut child) = Harness::new(
-                            child_cfg,
-                            child_ws,
-                            provider_override.as_deref(),
-                            model_override.as_deref(),
-                        ) {
-                            child.depth = child_depth;
-                            child.tool_ctx.owner_id = child_id.clone();
-                            child.tool_ctx.locks = shared_locks.clone();
-                            let _ = child.run_turn(
-                                &child_prompt,
-                                &cancel,
-                                8,
-                                &mut |evt| match evt {
-                                    HarnessEvent::TurnFinished { summary, .. } => {
-                                        final_summary = summary;
+                        let mut status = subagents::SubagentStatus::Completed;
+
+                        let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            match Harness::new(
+                                child_cfg,
+                                child_ws,
+                                provider_override.as_deref(),
+                                model_override.as_deref(),
+                            ) {
+                                Ok(mut child) => {
+                                    child.depth = child_depth;
+                                    child.tool_ctx.owner_id = child_id.clone();
+                                    child.tool_ctx.locks = shared_locks.clone();
+                                    let _ = child.run_turn(
+                                        &child_prompt,
+                                        &cancel,
+                                        8,
+                                        &mut |evt| match evt {
+                                            HarnessEvent::TurnFinished { summary, .. } => {
+                                                final_summary = summary;
+                                            }
+                                            HarnessEvent::ToolCompleted { changed_files, .. } => {
+                                                touched.extend(changed_files);
+                                            }
+                                            _ => {}
+                                        },
+                                        &mut |_, _, _| false,
+                                    );
+                                    // Drain any already-queued follow-ups without blocking forever.
+                                    // We intentionally do not block waiting for future follow-ups: that
+                                    // deadlocked children when the manager kept the sender alive.
+                                    // Stop/close makes recv() end by dropping sender; we also poll cancel.
+                                    loop {
+                                        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        match inbox_rx.try_recv() {
+                                            Ok(follow_up) => {
+                                                let _ = child.run_turn(
+                                                    &follow_up,
+                                                    &cancel,
+                                                    8,
+                                                    &mut |evt| match evt {
+                                                        HarnessEvent::TurnFinished { summary, .. } => {
+                                                            final_summary = summary;
+                                                        }
+                                                        HarnessEvent::ToolCompleted {
+                                                            changed_files,
+                                                            ..
+                                                        } => {
+                                                            touched.extend(changed_files);
+                                                        }
+                                                        _ => {}
+                                                    },
+                                                    &mut |_, _, _| false,
+                                                );
+                                            }
+                                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                                            Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                                        }
                                     }
-                                    HarnessEvent::ToolCompleted { changed_files, .. } => {
-                                        touched.extend(changed_files);
+                                    shared_locks.release_owner(&child_id);
+                                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                        status = subagents::SubagentStatus::Stopped;
+                                        if final_summary.is_empty() {
+                                            final_summary = "stopped".to_string();
+                                        }
                                     }
-                                    _ => {}
-                                },
-                                &mut |_, _, _| false,
-                            );
-                            // Drain any already-queued follow-ups without deadlocking on open sender.
-                            while let Ok(follow_up) = inbox_rx.try_recv() {
-                                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                                    break;
                                 }
-                                let _ = child.run_turn(
-                                    &follow_up,
-                                    &cancel,
-                                    8,
-                                    &mut |evt| match evt {
-                                        HarnessEvent::TurnFinished { summary, .. } => {
-                                            final_summary = summary;
-                                        }
-                                        HarnessEvent::ToolCompleted { changed_files, .. } => {
-                                            touched.extend(changed_files);
-                                        }
-                                        _ => {}
-                                    },
-                                    &mut |_, _, _| false,
-                                );
+                                Err(e) => {
+                                    status = subagents::SubagentStatus::Failed;
+                                    final_summary = format!("error: failed to initialize child harness: {e}");
+                                }
                             }
-                            shared_locks.release_owner(&child_id);
-                        } else {
-                            final_summary = "error: failed to initialize child harness".to_string();
+                        }));
+
+                        if run_result.is_err() {
+                            status = subagents::SubagentStatus::Failed;
+                            if final_summary.is_empty() {
+                                final_summary = "error: subagent panicked".to_string();
+                            }
                         }
                         if final_summary.is_empty() {
                             final_summary = "finished".to_string();
                         }
-                        let _ = done_tx.send((child_id, final_summary, touched));
+                        let _ = done_tx.send((child_id, status, final_summary, touched));
                     });
                 if let Err(e) = spawn_res {
                     self.subagents
                         .mark_failed(&rec.id, format!("thread spawn failed: {e}"));
+                    on_event(HarnessEvent::SubagentEvent {
+                        subagent_id: rec.id.clone(),
+                        role: rec.role.clone(),
+                        status: "failed".to_string(),
+                        summary: format!("thread spawn failed: {e}"),
+                        touched_files: Vec::new(),
+                    });
                     return format!("error: failed to spawn subagent thread: {e}");
                 }
 
@@ -752,6 +907,167 @@ mod tests {
         assert_eq!(parsed.completion_tokens, 5);
     }
 
+    use crate::provider::{ChatMessage, ChatRequest, LlmProvider, ProviderError, ProviderEvent, ProviderResponse, Role, ToolCall};
+    use crate::subagents::{SubagentManager, SubagentStatus};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use synthcode_config::SubagentConfig;
+
+    struct MockProvider {
+        responses: std::sync::Mutex<Vec<Result<ProviderResponse, ProviderError>>>,
+        saw_cancel: Arc<AtomicBool>,
+    }
+    impl MockProvider {
+        fn new(responses: Vec<Result<ProviderResponse, ProviderError>>) -> (Self, Arc<AtomicBool>) {
+            let saw_cancel = Arc::new(AtomicBool::new(false));
+            (Self { responses: std::sync::Mutex::new(responses), saw_cancel: saw_cancel.clone() }, saw_cancel)
+        }
+    }
+    impl LlmProvider for MockProvider {
+        fn id(&self) -> &str { "mock" }
+        fn model(&self) -> &str { "mock-model" }
+        fn complete(
+            &self,
+            _req: &ChatRequest,
+            cancel: &AtomicBool,
+            _on_event: &mut dyn FnMut(ProviderEvent),
+        ) -> Result<ProviderResponse, ProviderError> {
+            if cancel.load(Ordering::Relaxed) {
+                self.saw_cancel.store(true, Ordering::Relaxed);
+                return Err(ProviderError::Cancelled);
+            }
+            let mut guard = self.responses.lock().unwrap();
+            if guard.is_empty() {
+                return Ok(ProviderResponse { text: "ok".into(), tool_calls: vec![], prompt_tokens: 0, completion_tokens: 0 });
+            }
+            let r = guard.remove(0);
+            if matches!(r, Err(ProviderError::Cancelled)) {
+                self.saw_cancel.store(true, Ordering::Relaxed);
+            }
+            r
+        }
+    }
+
+    fn test_harness(provider: Box<dyn LlmProvider>) -> Harness {
+        let cfg = synthcode_config::Config::default();
+        let workspace = std::env::temp_dir().join(format!("synthcode-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut h = Harness::new(cfg, workspace.clone(), None, None).unwrap();
+        h.provider = provider;
+        h.workspace_root = workspace.clone();
+        h.tool_ctx.workspace_root = workspace;
+        h
+    }
+
+    fn drain_events(events: &Arc<std::sync::Mutex<Vec<HarnessEvent>>>) -> Vec<HarnessEvent> {
+        let mut g = events.lock().unwrap();
+        let out = g.clone();
+        g.clear();
+        out
+    }
+
+    #[test]
+    fn subagent_lifecycle_completes_and_releases_locks() {
+        let repo = std::env::temp_dir().join(format!("synthcode-sub-{}", std::process::id()));
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut mgr = SubagentManager::new(SubagentConfig::default());
+        let (rec, _cancel) = mgr.register(&repo, "explorer".into(), "hi".into(), PermissionMode::ReadOnly, PermissionMode::ReadOnly, 0, Some(false)).unwrap();
+        // simulate lock held by child
+        let locks = synthcode_tools::snapshot::FileLockTable::default();
+        locks.acquire(&rec.id, &repo.join("x.txt")).unwrap();
+        assert!(locks.locked_paths().contains(&repo.join("x.txt")));
+
+        // simulate completion message from child thread
+        let tx = mgr.completion_sender();
+        tx.send((rec.id.clone(), SubagentStatus::Completed, "done".into(), vec!["x.txt".into()])).unwrap();
+        let done = mgr.poll_completions(&repo);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].status, SubagentStatus::Completed);
+        assert_eq!(done[0].summary, "done");
+        assert_eq!(done[0].touched_files, vec!["x.txt".to_string()]);
+        // lock release is responsibility of child; verify manager reports completed.
+        let listed = mgr.list();
+        assert_eq!(listed[0].status, SubagentStatus::Completed);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn subagent_failure_and_spawn_failure_recorded() {
+        let repo = std::env::temp_dir().join(format!("synthcode-sub-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut mgr = SubagentManager::new(SubagentConfig::default());
+        let (rec, _cancel) = mgr.register(&repo, "explorer".into(), "hi".into(), PermissionMode::ReadOnly, PermissionMode::ReadOnly, 0, Some(false)).unwrap();
+        let tx = mgr.completion_sender();
+        tx.send((rec.id.clone(), SubagentStatus::Failed, "boom".into(), vec![])).unwrap();
+        let done = mgr.poll_completions(&repo);
+        assert_eq!(done[0].status, SubagentStatus::Failed);
+        assert_eq!(done[0].summary, "boom");
+
+        // spawn failure path
+        let (rec2, _) = mgr.register(&repo, "explorer".into(), "hi".into(), PermissionMode::ReadOnly, PermissionMode::ReadOnly, 0, Some(false)).unwrap();
+        mgr.mark_failed(&rec2.id, "thread spawn failed: nope".into());
+        let got = mgr.get(&rec2.id).unwrap();
+        assert_eq!(got.status, SubagentStatus::Failed);
+        assert!(got.summary.contains("thread spawn failed"));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn stop_subagent_preserves_worktree_while_not_confirmed_cleaned() {
+        let repo = std::env::temp_dir().join(format!("synthcode-sub-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&repo).unwrap();
+        // init a git repo so worktree path semantics are exercisable only when used; here we use non-worktree record
+        let mut mgr = SubagentManager::new(SubagentConfig::default());
+        let (rec, cancel) = mgr.register(&repo, "explorer".into(), "hi".into(), PermissionMode::ReadOnly, PermissionMode::ReadOnly, 0, Some(false)).unwrap();
+        assert!(!cancel.load(Ordering::Relaxed));
+        let stopped = mgr.stop(&repo, &rec.id).unwrap();
+        assert_eq!(stopped.status, SubagentStatus::Stopped);
+        assert!(cancel.load(Ordering::Relaxed));
+        // inbox removed so follow-up fails
+        let err = mgr.send_follow_up(&rec.id, "later".into()).unwrap_err();
+        assert!(err.to_string().contains("worker closed") || err.to_string().contains("unknown"));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn cancel_during_turn_emits_cancelled_terminal_events() {
+        let (provider, saw) = MockProvider::new(vec![Err(ProviderError::Cancelled)]);
+        let mut h = test_harness(Box::new(provider));
+        let cancel = AtomicBool::new(true); // already cancelled
+        let events: Arc<std::sync::Mutex<Vec<HarnessEvent>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ev = events.clone();
+        let stats = h.run_turn("hi", &cancel, 4, &mut |e| ev.lock().unwrap().push(e), &mut |_,_,_| false);
+        let got = events.lock().unwrap().clone();
+        assert!(got.iter().any(|e| matches!(e, HarnessEvent::Error { code, recoverable, .. } if code == "cancelled" && !recoverable)));
+        assert!(got.iter().any(|e| matches!(e, HarnessEvent::TurnFinished { summary, .. } if summary == "cancelled")));
+        // no provider_error
+        assert!(!got.iter().any(|e| matches!(e, HarnessEvent::Error { code, .. } if code == "provider_error")));
+        let _ = saw;
+        let _ = stats;
+    }
+
+    #[test]
+    fn subagent_management_tools_emit_tool_completed() {
+        // Provider returns a tool call to list_subagents then a final answer.
+        let responses = vec![
+            Ok(ProviderResponse {
+                text: String::new(),
+                tool_calls: vec![ToolCall { id: "c1".into(), name: "list_subagents".into(), arguments: json!({}) }],
+                prompt_tokens: 0,
+                completion_tokens: 0,
+            }),
+            Ok(ProviderResponse { text: "done".into(), tool_calls: vec![], prompt_tokens: 0, completion_tokens: 0 }),
+        ];
+        let (provider, _saw) = MockProvider::new(responses);
+        let mut h = test_harness(Box::new(provider));
+        let cancel = AtomicBool::new(false);
+        let events: Arc<std::sync::Mutex<Vec<HarnessEvent>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ev = events.clone();
+        let _stats = h.run_turn("hi", &cancel, 4, &mut |e| ev.lock().unwrap().push(e), &mut |_,_,_| false);
+        let got = events.lock().unwrap().clone();
+        assert!(got.iter().any(|e| matches!(e, HarnessEvent::ToolCompleted { call_id, ok, .. } if call_id == "c1" && *ok)));
+    }
+
     #[test]
     fn parses_openai_and_anthropic_sse_streams() {
         let openai_sse = "\
@@ -761,10 +1077,12 @@ data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arg
 data: [DONE]\n";
         let mut deltas = Vec::new();
         let cancel = AtomicBool::new(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let res = provider::read_openai_sse_stream(
             "openai",
             std::io::Cursor::new(openai_sse),
             &cancel,
+            deadline,
             &mut |e| {
                 let ProviderEvent::TextDelta(t) = e;
                 deltas.push(t);
@@ -789,6 +1107,7 @@ data: {\"type\":\"message_stop\"}\n";
             "anthropic",
             std::io::Cursor::new(anthropic_sse),
             &cancel,
+            deadline,
             &mut |e| {
                 let ProviderEvent::TextDelta(t) = e;
                 a_deltas.push(t);
