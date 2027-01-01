@@ -200,13 +200,21 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 std::thread::Builder::new()
                     .name("synthcode-serve-core".to_string())
                     .spawn(move || {
-                        let Ok(mut harness) = Harness::new(
+                        let mut harness = match Harness::new(
                             worker_cfg,
                             worker_ws,
                             worker_provider.as_deref(),
                             worker_model.as_deref(),
-                        ) else {
-                            return;
+                        ) {
+                            Ok(h) => h,
+                            Err(e) => {
+                                worker_hub.push_event(HarnessEvent::Error {
+                                    code: "init_error".to_string(),
+                                    message: e.to_string(),
+                                    recoverable: false,
+                                });
+                                return;
+                            }
                         };
                         let cancel = worker_cancel;
                         let mut allowed_session_tools: std::collections::HashSet<String> =
@@ -771,9 +779,47 @@ fn spawn_harness_worker(
                                             return false;
                                         }
                                         synthcode_channels::HarnessCommand::StopSubagent { subagent_id } => {
-                                            let _ = harness.subagents.stop(&harness.workspace_root, &subagent_id);
+                                            if let Ok(rec) = harness.subagents.stop(&harness.workspace_root, &subagent_id) {
+                                                let _ = tx.send(HarnessEvent::SubagentEvent {
+                                                    subagent_id: rec.id,
+                                                    role: rec.role,
+                                                    status: "stopped".to_string(),
+                                                    summary: rec.summary,
+                                                    touched_files: rec.touched_files,
+                                                });
+                                            }
                                         }
-                                        _ => {}
+                                        synthcode_channels::HarnessCommand::SetMode { mode } => {
+                                            harness.mode = match mode {
+                                                synthcode_channels::Mode::ReadOnly => PermissionMode::ReadOnly,
+                                                synthcode_channels::Mode::Ask => PermissionMode::Ask,
+                                                synthcode_channels::Mode::AutoEdit => PermissionMode::AutoEdit,
+                                                synthcode_channels::Mode::Trusted => PermissionMode::Trusted,
+                                            };
+                                        }
+                                        synthcode_channels::HarnessCommand::SetProvider { provider_id, model } => {
+                                            if let Err(e) = harness.set_provider(&provider_id, model.as_deref()) {
+                                                let _ = tx.send(HarnessEvent::Error {
+                                                    code: "provider_err".to_string(),
+                                                    message: e.to_string(),
+                                                    recoverable: true,
+                                                });
+                                            }
+                                        }
+                                        synthcode_channels::HarnessCommand::SelectVoice { voice_id } => {
+                                            let _ = tx.send(HarnessEvent::VoiceState {
+                                                status: synthcode_channels::VoiceStatus::Idle,
+                                                voice_id: Some(voice_id),
+                                                progress: None,
+                                            });
+                                        }
+                                        other => {
+                                            let _ = tx.send(HarnessEvent::Error {
+                                                code: "busy_approval".to_string(),
+                                                message: format!("ignored command during pending approval: {:?}", std::mem::discriminant(&other)),
+                                                recoverable: true,
+                                            });
+                                        }
                                     }
                                 }
                                 false

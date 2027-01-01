@@ -266,8 +266,21 @@ impl Harness {
                 return stats;
             }
 
-            for tc in resp.tool_calls {
+            let mut cancelled_mid_tools = false;
+            let mut tool_iter = resp.tool_calls.into_iter();
+            while let Some(tc) = tool_iter.next() {
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.messages.push(ChatMessage::tool_result(
+                        tc.id.clone(),
+                        "error: cancelled by user".to_string(),
+                    ));
+                    for remaining in tool_iter {
+                        self.messages.push(ChatMessage::tool_result(
+                            remaining.id,
+                            "error: cancelled by user".to_string(),
+                        ));
+                    }
+                    cancelled_mid_tools = true;
                     break;
                 }
                 stats.tool_calls += 1;
@@ -283,6 +296,20 @@ impl Harness {
                     self.dispatch_tool(&tc.id, &tc.name, &tc.arguments, cancel, on_event, approve);
                 self.messages
                     .push(ChatMessage::tool_result(tc.id, result_text));
+            }
+            if cancelled_mid_tools {
+                stats.duration_ms = started.elapsed().as_millis() as u64;
+                on_event(HarnessEvent::Error {
+                    code: "cancelled".to_string(),
+                    message: "turn cancelled".to_string(),
+                    recoverable: true,
+                });
+                on_event(HarnessEvent::TurnFinished {
+                    turn_id,
+                    summary: "cancelled".to_string(),
+                    stats: stats.clone(),
+                });
+                return stats;
             }
         }
 

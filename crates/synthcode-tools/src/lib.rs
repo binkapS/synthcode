@@ -419,8 +419,17 @@ fn apply_patch_tool(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, T
     }
 
     // Acquire all locks before mutating.
+    let mut acquired: Vec<PathBuf> = Vec::new();
     for (path, _, _, _) in &staged {
-        ctx.locks.acquire(&ctx.owner_id, path)?;
+        if let Err(e) = ctx.locks.acquire(&ctx.owner_id, path) {
+            for p in &acquired {
+                // best-effort: release only paths we acquired in this call
+                let _ = p;
+            }
+            ctx.locks.release_owner(&ctx.owner_id);
+            return Err(e.into());
+        }
+        acquired.push(path.clone());
     }
 
     // Phase 2: record snapshots and write atomically, rolling back on error.
@@ -648,35 +657,24 @@ pub fn run_command_with_cancel(
 
     let timeout = Duration::from_secs(ctx.command_timeout_secs.max(1));
     let started = Instant::now();
+    let mut cancelled = false;
+    let mut timed_out = false;
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
             kill_child_tree(&mut child);
-            let _ = child.wait();
-            return Ok(ToolOutput {
-                ok: false,
-                text: "[cancelled] command terminated".to_string(),
-                diff: None,
-                changed_files: Vec::new(),
-            });
+            break child.wait();
         }
         if started.elapsed() >= timeout {
+            timed_out = true;
             kill_child_tree(&mut child);
-            let _ = child.wait();
-            return Ok(ToolOutput {
-                ok: false,
-                text: format!(
-                    "[timeout] command exceeded {}s and was killed",
-                    timeout.as_secs()
-                ),
-                diff: None,
-                changed_files: Vec::new(),
-            });
+            break child.wait();
         }
         match child
             .try_wait()
             .map_err(|e| ToolError::Command(e.to_string()))?
         {
-            Some(st) => break st,
+            Some(st) => break Ok(st),
             None => std::thread::sleep(Duration::from_millis(20)),
         }
     };
@@ -701,6 +699,34 @@ pub fn run_command_with_cancel(
         combined.push_str("\n... [truncated]");
     }
 
+    if cancelled {
+        let mut text = "[cancelled] command terminated".to_string();
+        if !combined.is_empty() {
+            text.push_str("\n");
+            text.push_str(&combined);
+        }
+        return Ok(ToolOutput {
+            ok: false,
+            text,
+            diff: None,
+            changed_files: Vec::new(),
+        });
+    }
+    if timed_out {
+        let mut text = format!("[timeout] command exceeded {}s and was killed", timeout.as_secs());
+        if !combined.is_empty() {
+            text.push_str("\n");
+            text.push_str(&combined);
+        }
+        return Ok(ToolOutput {
+            ok: false,
+            text,
+            diff: None,
+            changed_files: Vec::new(),
+        });
+    }
+
+    let status = status.map_err(|e| ToolError::Command(e.to_string()))?;
     let ok = status.success();
     let code = status.code().unwrap_or(-1);
     Ok(ToolOutput {
