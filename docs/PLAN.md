@@ -86,10 +86,9 @@ Keep the default build fast and tiny; layer capabilities with explicit features:
 | `gui` | `synthcode-gui` (`gpui` + `gpui-kit` desktop app) | ❌ |
 | `voice` | `synthcode-voice` TTS with `ptts` (`gradium/phonon-31m-en` + catalog) | ❌ |
 | `voice-stt` | `synthcode-voice` STT with **Moonshine** (`moonshine-rs` / ONNX Runtime) | ❌ |
-| `voice-all` | `voice` + `voice-stt` (full local voice I/O) | ❌ |
-| `voice-llamacpp` | Optional sidecar backend invoking `llama-tts` (GGUF) | ❌ |
+| `audio-io` | `synthcode-voice` live audio device I/O (`cpal`) | ❌ |
 | `mcp` | `synthcode-mcp` stdio JSON-RPC client | ❌ |
-| `full` | `tui`, `webui`, `gui`, `voice-all`, `mcp` | ❌ |
+| `full` | `tui`, `webui`, `gui`, `voice`, `voice-stt`, `audio-io`, `mcp` | ❌ |
 
 ---
 
@@ -415,7 +414,7 @@ Fast, scriptable, Unix-friendly entrypoint.
   - `synthcode voice test "Build succeeded, all tests pass."`
   - `synthcode --voice summary "fix failing test in lexer"`
 - **Session management:** `synthcode sessions`, `synthcode resume <id>`, `synthcode undo`
-- **Exit codes:** `0` success, `1` error, `2` permission denied / aborted, `3` test/verify failure.
+- **Exit codes:** `0` success, `1` error/aborted (finer-grained codes like permission-denied/test-failure are not yet distinguished).
 
 ### 6.2 TUI Interface (`synthcode-tui`)
 
@@ -440,13 +439,13 @@ Self-contained browser UI served directly from the `synthcode` binary — **zero
     - `GET /api/events` — Server-Sent Events (SSE) stream of `HarnessEvent`
     - `POST /api/command` — JSON `HarnessCommand` submission
     - `GET /api/diff?path=...` — full file diff payload
-    - `GET /api/audio/stream` — live 24 kHz PCM/WAV chunk stream (or binary WS frames)
+    - `GET /api/audio/stream` — live 24 kHz mono PCM (s16le) audio stream
     - `GET /api/health` — status, active model, voice readiness
 - **Frontend UI (vanilla HTML/CSS/ES Modules):**
   - Clean 3-column layout: **Workspace Tree & Sessions** (left) · **Task Timeline & Prompt** (center) · **Diff Viewer & Approval Bar** (right).
   - **Voice controls:** Mode selector (`off`/`alerts`/`summary`/`full`), voice dropdown, download progress banner if Phonon isn't cached, live subtle speaking indicator, instant stop/mute button.
   - **Audio playback:** Web Audio API `AudioContext` streaming 24 kHz Float32 chunks straight from the server's Phonon engine with minimal jitter buffer and instant flush on barge-in.
-  - **Security:** CSRF/Origin check + random session token injected into `index.html` on localhost serve; strict CSP header (`default-src 'self'`).
+  - **Security:** CSRF/Origin check + random session token injected into `index.html` on localhost serve; per-response nonce-based strict CSP (`default-src 'self'; script-src/style-src 'nonce-...'`; no `unsafe-inline`), Host-header validation, and optional bearer token auth for remote bind.
   - **Theme:** Light/dark CSS variables, keyboard shortcuts mirroring TUI (`Ctrl+Enter`, `Esc`, `Ctrl+M`).
 
 ### 6.4 Native GUI Interface (`synthcode-gui` — GPUI + `gpui-kit`)
@@ -481,7 +480,7 @@ Fast, GPU-accelerated native desktop application built on **GPUI** (created by Z
 - [x] Implement `synthcode-core` `LlmProvider` trait with **OpenAI**, **Anthropic**, **Ollama**, **`llama.cpp`**, **vLLM**, and **Custom OpenAI-compatible** adapters *(streaming SSE deltas pending)*.
 - [x] Implement `synthcode-tools`: `read_file`, `edit_file`, `apply_patch`, `write_file`, `search_code`, `list_dir`, `run_command`, `git_ops`, `undo_edit`, and **subagent tools** (`spawn_subagent`, `send_to_subagent`, `list_subagents`, `stop_subagent`) with workspace confinement, atomic writes, and depth/concurrency guards.
 - [x] Implement agent loop, subagent orchestrator, approval state machine, JSONL session persistence, and `synthcode-channels` event/command contract.
-- [x] Implement `synthcode-cli` (`prompt`, `config`, `sessions`, `resume`, `--provider`, `--model`, `--read-only`, `--auto-edit`, `--format json`; `undo` subcommand pending).
+- [x] Implement `synthcode-cli` (`prompt`, `config`, `sessions`, `resume`, `undo`, `--provider`, `--model`, `--read-only`, `--auto-edit`, `--format json`).
 - **Exit criteria:** Unit + integration tests pass; can safely read, edit, diff, verify, delegate to subagents, and undo changes across OpenAI, Anthropic, and local OpenAI-compatible servers.
 
 ### Phase 2 — Voice Engine (Phonon TTS + Catalog + Moonshine STT)
@@ -499,7 +498,7 @@ Fast, GPU-accelerated native desktop application built on **GPUI** (created by Z
 - **Exit criteria:** Full interactive edit-approve-diff-undo-subagent-voice workflow works smoothly over SSH/terminal.
 
 ### Phase 4 — WebUI Interface
-- [x] Add localhost-bound `tiny_http` embedded server in `synthcode-webui` (`/`, `/api/health`, `/api/voices`, `/api/events` SSE, `/api/audio/stream` 24 kHz PCM L16, `/api/command`, strict CSP header, `EventHub` with barge-in audio flush).
+- [x] Add localhost-bound `tiny_http` embedded server in `synthcode-webui` (`/`, `/api/health`, `/api/voices`, `/api/events` SSE, `/api/audio/stream` 24 kHz PCM L16, `/api/command`, strict per-response nonce CSP, Host-header validation, optional bearer auth for remote bind, `EventHub` with barge-in audio flush).
 - [x] Build zero-bundler embedded HTML/CSS/ES-module UI with Phonon voice catalog picker, provider/model pill, live `EventSource('/api/events')` timeline updates, prompt composer, and diff pane.
 - **Exit criteria:** Single binary serves the WebUI with zero external runtime; live edits, diffs, approvals, subagents, and voice I/O work in-browser.
 
