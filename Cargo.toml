@@ -1,6 +1,63 @@
-[package]
-name = "synthcode"
+[workspace]
+resolver = "3"
+members = [
+    "crates/synthcode-config",
+    "crates/synthcode-channels",
+    "crates/synthcode-tools",
+    "crates/synthcode-core",
+    "crates/synthcode-cli",
+    "crates/synthcode-mcp",
+    "crates/synthcode-voice",
+    "crates/synthcode-tui",
+    "crates/synthcode-webui",
+    "crates/synthcode-gui",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+synthcode-config = { path = "crates/synthcode-config" }
+synthcode-channels = { path = "crates/synthcode-channels" }
+synthcode-tools = { path = "crates/synthcode-tools" }
+synthcode-core = { path = "crates/synthcode-core" }
+synthcode-cli = { path = "crates/synthcode-cli" }
+synthcode-mcp = { path = "crates/synthcode-mcp" }
+synthcode-voice = { path = "crates/synthcode-voice" }
+synthcode-tui = { path = "crates/synthcode-tui" }
+synthcode-webui = { path = "crates/synthcode-webui" }
+synthcode-gui = { path = "crates/synthcode-gui" }
+
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.158"
+toml = "0.8.23"
+similar = "2.7.0"
+walkdir = "2.5.1"
+pico-args = "0.5.0"
+thiserror = "2.0.28"
+ureq = { version = "2.12.1", default-features = false, features = ["tls", "json"] }
+
+[package]
+name = "synthcode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+tui = ["dep:synthcode-tui"]
+webui = ["dep:synthcode-webui"]
+gui = ["dep:synthcode-gui"]
+voice = ["dep:synthcode-voice"]
+mcp = ["dep:synthcode-mcp"]
+full = ["tui", "webui", "gui", "voice", "mcp"]
 
 [dependencies]
+synthcode-cli = { workspace = true }
+synthcode-tui = { workspace = true, optional = true }
+synthcode-webui = { workspace = true, optional = true }
+synthcode-gui = { workspace = true, optional = true }
+synthcode-voice = { workspace = true, optional = true }
+synthcode-mcp = { workspace = true, optional = true }

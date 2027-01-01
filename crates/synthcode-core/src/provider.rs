@@ -1,0 +1,477 @@
+//! Streaming-capable LLM provider trait and adapters:
+//! - OpenAI-compatible (OpenAI, Ollama, llama.cpp, vLLM, Custom)
+//! - Anthropic native Messages API
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
+use synthcode_config::{ProviderKind, ResolvedProvider};
+use synthcode_tools::ToolSchema;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ProviderError {
+    #[error("missing API key for provider '{0}'")]
+    MissingApiKey(String),
+    #[error("http error from '{provider}': {message}")]
+    Http { provider: String, message: String },
+    #[error("invalid response from '{provider}': {message}")]
+    Parse { provider: String, message: String },
+    #[error("request cancelled")]
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: Role,
+    pub content: String,
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: Role::System,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: Role::User,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+    pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Self {
+            role: Role::Assistant,
+            content: content.into(),
+            tool_calls,
+            tool_call_id: None,
+        }
+    }
+    pub fn tool_result(call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: Role::Tool,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(call_id.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatRequest {
+    pub messages: Vec<ChatMessage>,
+    pub tools: Vec<ToolSchema>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProviderResponse {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum ProviderEvent {
+    TextDelta(String),
+}
+
+pub trait LlmProvider: Send + Sync {
+    fn id(&self) -> &str;
+    fn model(&self) -> &str;
+    fn complete(
+        &self,
+        req: &ChatRequest,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(ProviderEvent),
+    ) -> Result<ProviderResponse, ProviderError>;
+}
+
+pub fn build_provider(resolved: &ResolvedProvider) -> Box<dyn LlmProvider> {
+    match resolved.kind {
+        ProviderKind::Anthropic => Box::new(AnthropicProvider {
+            id: resolved.id.clone(),
+            base_url: resolved.base_url.clone(),
+            model: resolved.model.clone(),
+            api_key: resolved.api_key.clone(),
+            extra_headers: resolved.extra_headers.clone(),
+        }),
+        ProviderKind::OpenAiCompatible => Box::new(OpenAiCompatProvider {
+            id: resolved.id.clone(),
+            base_url: resolved.base_url.clone(),
+            model: resolved.model.clone(),
+            api_key: resolved.api_key.clone(),
+            extra_headers: resolved.extra_headers.clone(),
+        }),
+    }
+}
+
+pub struct OpenAiCompatProvider {
+    pub id: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<String>,
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+impl LlmProvider for OpenAiCompatProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn complete(
+        &self,
+        req: &ChatRequest,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(ProviderEvent),
+    ) -> Result<ProviderResponse, ProviderError> {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ProviderError::Cancelled);
+        }
+
+        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let messages: Vec<Value> = req
+            .messages
+            .iter()
+            .map(|m| match m.role {
+                Role::System => json!({ "role": "system", "content": m.content }),
+                Role::User => json!({ "role": "user", "content": m.content }),
+                Role::Tool => json!({
+                    "role": "tool",
+                    "tool_call_id": m.tool_call_id,
+                    "content": m.content,
+                }),
+                Role::Assistant => {
+                    if m.tool_calls.is_empty() {
+                        json!({ "role": "assistant", "content": m.content })
+                    } else {
+                        let calls: Vec<Value> = m
+                            .tool_calls
+                            .iter()
+                            .map(|tc| {
+                                json!({
+                                    "id": tc.id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": tc.name,
+                                        "arguments": tc.arguments.to_string(),
+                                    }
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "role": "assistant",
+                            "content": m.content,
+                            "tool_calls": calls,
+                        })
+                    }
+                }
+            })
+            .collect();
+
+        let mut body = json!({
+            "model": self.model,
+            "messages": messages,
+            "stream": false,
+        });
+        if !req.tools.is_empty() {
+            let tools: Vec<Value> = req
+                .tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters,
+                        }
+                    })
+                })
+                .collect();
+            body["tools"] = Value::Array(tools);
+        }
+
+        let mut request = ureq::post(&url).set("Content-Type", "application/json");
+        if let Some(key) = &self.api_key {
+            request = request.set("Authorization", &format!("Bearer {key}"));
+        }
+        for (k, v) in &self.extra_headers {
+            request = request.set(k, v);
+        }
+
+        let resp = request
+            .send_json(body)
+            .map_err(|e| ProviderError::Http {
+                provider: self.id.clone(),
+                message: e.to_string(),
+            })?;
+        let data: Value = resp.into_json().map_err(|e| ProviderError::Parse {
+            provider: self.id.clone(),
+            message: e.to_string(),
+        })?;
+
+        let parsed = parse_openai_response(&self.id, &data)?;
+        if !parsed.text.is_empty() {
+            on_event(ProviderEvent::TextDelta(parsed.text.clone()));
+        }
+        Ok(parsed)
+    }
+}
+
+pub fn parse_openai_response(provider: &str, data: &Value) -> Result<ProviderResponse, ProviderError> {
+    let msg = data
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first())
+        .and_then(|c| c.get("message"))
+        .ok_or_else(|| ProviderError::Parse {
+            provider: provider.to_string(),
+            message: "missing choices[0].message".to_string(),
+        })?;
+
+    let text = msg
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let mut tool_calls = Vec::new();
+    if let Some(arr) = msg.get("tool_calls").and_then(Value::as_array) {
+        for tc in arr {
+            let id = tc.get("id").and_then(Value::as_str).unwrap_or("call_0").to_string();
+            let name = tc
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let raw_args = tc
+                .get("function")
+                .and_then(|f| f.get("arguments"))
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            let arguments = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+            tool_calls.push(ToolCall {
+                id,
+                name,
+                arguments,
+            });
+        }
+    }
+
+    let prompt_tokens = data
+        .get("usage")
+        .and_then(|u| u.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let completion_tokens = data
+        .get("usage")
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+
+    Ok(ProviderResponse {
+        text,
+        tool_calls,
+        prompt_tokens,
+        completion_tokens,
+    })
+}
+
+pub struct AnthropicProvider {
+    pub id: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<String>,
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+impl LlmProvider for AnthropicProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn complete(
+        &self,
+        req: &ChatRequest,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(ProviderEvent),
+    ) -> Result<ProviderResponse, ProviderError> {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ProviderError::Cancelled);
+        }
+        let api_key = self
+            .api_key
+            .as_deref()
+            .ok_or_else(|| ProviderError::MissingApiKey(self.id.clone()))?;
+
+        let mut system_parts = Vec::new();
+        let mut messages = Vec::new();
+        for m in &req.messages {
+            match m.role {
+                Role::System => system_parts.push(m.content.as_str()),
+                Role::User => messages.push(json!({ "role": "user", "content": m.content })),
+                Role::Tool => messages.push(json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": m.tool_call_id,
+                        "content": m.content,
+                    }]
+                })),
+                Role::Assistant => {
+                    let mut blocks = Vec::new();
+                    if !m.content.is_empty() {
+                        blocks.push(json!({ "type": "text", "text": m.content }));
+                    }
+                    for tc in &m.tool_calls {
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "input": tc.arguments,
+                        }));
+                    }
+                    messages.push(json!({ "role": "assistant", "content": blocks }));
+                }
+            }
+        }
+
+        let mut body = json!({
+            "model": self.model,
+            "max_tokens": 4096,
+            "messages": messages,
+        });
+        if !system_parts.is_empty() {
+            body["system"] = Value::String(system_parts.join("\n\n"));
+        }
+        if !req.tools.is_empty() {
+            let tools: Vec<Value> = req
+                .tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "input_schema": t.parameters,
+                    })
+                })
+                .collect();
+            body["tools"] = Value::Array(tools);
+        }
+
+        let mut request = ureq::post(&self.base_url)
+            .set("Content-Type", "application/json")
+            .set("x-api-key", api_key)
+            .set("anthropic-version", "2023-06-01");
+        for (k, v) in &self.extra_headers {
+            request = request.set(k, v);
+        }
+
+        let resp = request
+            .send_json(body)
+            .map_err(|e| ProviderError::Http {
+                provider: self.id.clone(),
+                message: e.to_string(),
+            })?;
+        let data: Value = resp.into_json().map_err(|e| ProviderError::Parse {
+            provider: self.id.clone(),
+            message: e.to_string(),
+        })?;
+
+        let parsed = parse_anthropic_response(&self.id, &data)?;
+        if !parsed.text.is_empty() {
+            on_event(ProviderEvent::TextDelta(parsed.text.clone()));
+        }
+        Ok(parsed)
+    }
+}
+
+pub fn parse_anthropic_response(
+    provider: &str,
+    data: &Value,
+) -> Result<ProviderResponse, ProviderError> {
+    let blocks = data
+        .get("content")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ProviderError::Parse {
+            provider: provider.to_string(),
+            message: "missing content array".to_string(),
+        })?;
+
+    let mut text = String::new();
+    let mut tool_calls = Vec::new();
+    for b in blocks {
+        match b.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(t) = b.get("text").and_then(Value::as_str) {
+                    text.push_str(t);
+                }
+            }
+            Some("tool_use") => {
+                let id = b.get("id").and_then(Value::as_str).unwrap_or("tool_0").to_string();
+                let name = b.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                let arguments = b.get("input").cloned().unwrap_or_else(|| json!({}));
+                tool_calls.push(ToolCall {
+                    id,
+                    name,
+                    arguments,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let prompt_tokens = data
+        .get("usage")
+        .and_then(|u| u.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let completion_tokens = data
+        .get("usage")
+        .and_then(|u| u.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+
+    Ok(ProviderResponse {
+        text,
+        tool_calls,
+        prompt_tokens,
+        completion_tokens,
+    })
+}

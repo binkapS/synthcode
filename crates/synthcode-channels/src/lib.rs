@@ -1,0 +1,238 @@
+//! Shared command/event protocol between `synthcode-core` and all frontends
+//! (CLI, TUI, WebUI, GPUI desktop GUI). Apache-2.0.
+
+use serde::{Deserialize, Serialize};
+use std::sync::mpsc::{self, Receiver, Sender};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    ReadOnly,
+    Ask,
+    AutoEdit,
+    Trusted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum ApprovalDecision {
+    AllowOnce,
+    AllowSession,
+    Deny { reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UndoScope {
+    LastEdit,
+    LastTurn,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub enum HarnessCommand {
+    SubmitPrompt {
+        text: String,
+        #[serde(default)]
+        attachments: Vec<String>,
+        mode: Option<Mode>,
+    },
+    ApproveToolCall {
+        call_id: String,
+        decision: ApprovalDecision,
+    },
+    CancelTurn,
+    Undo {
+        scope: UndoScope,
+    },
+    SetMode {
+        mode: Mode,
+    },
+    SetProvider {
+        provider_id: String,
+        model: Option<String>,
+    },
+    StopSubagent {
+        subagent_id: String,
+    },
+    SetVoice {
+        enabled: bool,
+        voice_id: Option<String>,
+        muted: bool,
+        rate: Option<f32>,
+    },
+    SelectVoice {
+        voice_id: String,
+    },
+    DownloadVoice {
+        voice_id: String,
+    },
+    SpeakText {
+        text: String,
+    },
+    StopSpeech,
+    StartListening,
+    StopListening,
+    LoadSession {
+        session_id: String,
+    },
+    NewSession,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VoiceStatus {
+    Idle,
+    Downloading,
+    Synthesizing,
+    Speaking,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SttStatus {
+    Idle,
+    Downloading,
+    Listening,
+    Transcribing,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TurnStats {
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub tool_calls: usize,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub enum HarnessEvent {
+    TurnStarted {
+        turn_id: u64,
+    },
+    TokenDelta {
+        turn_id: u64,
+        text: String,
+    },
+    ToolRequested {
+        call_id: String,
+        tool: String,
+        summary: String,
+        diff_preview: Option<String>,
+    },
+    ToolCompleted {
+        call_id: String,
+        ok: bool,
+        output_summary: String,
+        changed_files: Vec<String>,
+    },
+    SubagentEvent {
+        subagent_id: String,
+        role: String,
+        status: String,
+        summary: String,
+        touched_files: Vec<String>,
+    },
+    DiffUpdated {
+        path: String,
+        unified_diff: String,
+    },
+    ApprovalRequired {
+        call_id: String,
+        reason: String,
+        preview: String,
+    },
+    VoiceState {
+        status: VoiceStatus,
+        voice_id: Option<String>,
+        progress: Option<f32>,
+    },
+    SttState {
+        status: SttStatus,
+        partial_text: Option<String>,
+        final_text: Option<String>,
+    },
+    AudioChunk {
+        seq: u64,
+        sample_rate: u32,
+        pcm_i16: Vec<i16>,
+    },
+    TurnFinished {
+        turn_id: u64,
+        summary: String,
+        stats: TurnStats,
+    },
+    Error {
+        code: String,
+        message: String,
+        recoverable: bool,
+    },
+}
+
+/// Bidirectional in-process channel pair connecting core and a frontend shell.
+pub struct FrontendHandle {
+    pub cmd_tx: Sender<HarnessCommand>,
+    pub event_rx: Receiver<HarnessEvent>,
+}
+
+pub struct CoreHandle {
+    pub cmd_rx: Receiver<HarnessCommand>,
+    pub event_tx: Sender<HarnessEvent>,
+}
+
+pub fn in_proc_channel() -> (FrontendHandle, CoreHandle) {
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::channel();
+    (
+        FrontendHandle { cmd_tx, event_rx },
+        CoreHandle { cmd_rx, event_tx },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_and_event_json_roundtrip() {
+        let cmd = HarnessCommand::SubmitPrompt {
+            text: "fix bug".into(),
+            attachments: vec!["src/lib.rs".into()],
+            mode: Some(Mode::AutoEdit),
+        };
+        let raw = serde_json::to_string(&cmd).unwrap();
+        let parsed: HarnessCommand = serde_json::from_str(&raw).unwrap();
+        assert!(matches!(parsed, HarnessCommand::SubmitPrompt { .. }));
+
+        let evt = HarnessEvent::SubagentEvent {
+            subagent_id: "sub-1".into(),
+            role: "explorer".into(),
+            status: "running".into(),
+            summary: "scanning src/".into(),
+            touched_files: vec![],
+        };
+        let raw_evt = serde_json::to_string(&evt).unwrap();
+        let parsed_evt: HarnessEvent = serde_json::from_str(&raw_evt).unwrap();
+        assert!(matches!(parsed_evt, HarnessEvent::SubagentEvent { .. }));
+    }
+
+    #[test]
+    fn channel_delivers_messages() {
+        let (fe, core) = in_proc_channel();
+        fe.cmd_tx.send(HarnessCommand::CancelTurn).unwrap();
+        assert!(matches!(
+            core.cmd_rx.recv().unwrap(),
+            HarnessCommand::CancelTurn
+        ));
+        core.event_tx
+            .send(HarnessEvent::TurnStarted { turn_id: 1 })
+            .unwrap();
+        assert!(matches!(
+            fe.event_rx.recv().unwrap(),
+            HarnessEvent::TurnStarted { turn_id: 1 }
+        ));
+    }
+}

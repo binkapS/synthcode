@@ -1,0 +1,154 @@
+//! Subagent lifecycle management with depth/concurrency guards, permission capping,
+//! file-level write locks (default), and opt-in `git worktree` isolation.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use synthcode_config::{PermissionMode, SubagentConfig};
+use synthcode_tools::snapshot::create_git_worktree;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum SubagentError {
+    #[error("maximum active subagents ({0}) reached")]
+    MaxSubagents(usize),
+    #[error("maximum subagent depth ({0}) reached")]
+    MaxDepth(usize),
+    #[error("unknown subagent '{0}'")]
+    NotFound(String),
+    #[error("worktree setup failed: {0}")]
+    Worktree(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubagentStatus {
+    Running,
+    Completed,
+    Stopped,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentRecord {
+    pub id: String,
+    pub role: String,
+    pub prompt: String,
+    pub mode: PermissionMode,
+    pub depth: usize,
+    pub worktree_path: Option<PathBuf>,
+    pub status: SubagentStatus,
+    pub summary: String,
+    pub touched_files: Vec<String>,
+}
+
+pub struct SubagentManager {
+    config: SubagentConfig,
+    counter: usize,
+    records: HashMap<String, SubagentRecord>,
+    cancels: HashMap<String, Arc<AtomicBool>>,
+}
+
+impl SubagentManager {
+    pub fn new(config: SubagentConfig) -> Self {
+        Self {
+            config,
+            counter: 0,
+            records: HashMap::new(),
+            cancels: HashMap::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register(
+        &mut self,
+        repo_root: &std::path::Path,
+        role: String,
+        prompt: String,
+        requested_mode: PermissionMode,
+        parent_mode: PermissionMode,
+        parent_depth: usize,
+        opt_in_worktree: Option<bool>,
+    ) -> Result<(SubagentRecord, Arc<AtomicBool>), SubagentError> {
+        let active = self
+            .records
+            .values()
+            .filter(|r| r.status == SubagentStatus::Running)
+            .count();
+        if active >= self.config.max_subagents {
+            return Err(SubagentError::MaxSubagents(self.config.max_subagents));
+        }
+
+        let depth = parent_depth + 1;
+        if depth > self.config.max_depth {
+            return Err(SubagentError::MaxDepth(self.config.max_depth));
+        }
+
+        self.counter += 1;
+        let id = format!("sub-{}", self.counter);
+        let mode = requested_mode.cap_to(parent_mode);
+        let use_worktree = opt_in_worktree.unwrap_or(self.config.default_worktree_isolation);
+
+        let worktree_path = if use_worktree {
+            let wt = repo_root.join(".synthcode-worktrees").join(&id);
+            let branch = format!("synthcode/{id}");
+            create_git_worktree(repo_root, &branch, &wt)
+                .map_err(|e| SubagentError::Worktree(e.to_string()))?;
+            Some(wt)
+        } else {
+            None
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let record = SubagentRecord {
+            id: id.clone(),
+            role,
+            prompt,
+            mode,
+            depth,
+            worktree_path,
+            status: SubagentStatus::Running,
+            summary: "spawned".to_string(),
+            touched_files: Vec::new(),
+        };
+
+        self.records.insert(id.clone(), record.clone());
+        self.cancels.insert(id, Arc::clone(&cancel));
+        Ok((record, cancel))
+    }
+
+    pub fn stop(&mut self, id: &str) -> Result<SubagentRecord, SubagentError> {
+        let cancel = self
+            .cancels
+            .get(id)
+            .ok_or_else(|| SubagentError::NotFound(id.to_string()))?;
+        cancel.store(true, Ordering::Relaxed);
+        let rec = self
+            .records
+            .get_mut(id)
+            .ok_or_else(|| SubagentError::NotFound(id.to_string()))?;
+        rec.status = SubagentStatus::Stopped;
+        rec.summary = "stopped by request".to_string();
+        Ok(rec.clone())
+    }
+
+    pub fn complete(&mut self, id: &str, summary: String, touched_files: Vec<String>) {
+        if let Some(rec) = self.records.get_mut(id) {
+            rec.status = SubagentStatus::Completed;
+            rec.summary = summary;
+            rec.touched_files = touched_files;
+        }
+    }
+
+    pub fn list(&self) -> Vec<SubagentRecord> {
+        let mut out: Vec<_> = self.records.values().cloned().collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    pub fn get(&self, id: &str) -> Option<&SubagentRecord> {
+        self.records.get(id)
+    }
+}
