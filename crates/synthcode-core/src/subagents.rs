@@ -50,17 +50,46 @@ pub struct SubagentManager {
     records: HashMap<String, SubagentRecord>,
     cancels: HashMap<String, Arc<AtomicBool>>,
     inboxes: HashMap<String, std::sync::mpsc::Sender<String>>,
+    done_tx: std::sync::mpsc::Sender<(String, String, Vec<String>)>,
+    done_rx: std::sync::mpsc::Receiver<(String, String, Vec<String>)>,
 }
 
 impl SubagentManager {
     pub fn new(config: SubagentConfig) -> Self {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         Self {
             config,
             counter: 0,
             records: HashMap::new(),
             cancels: HashMap::new(),
             inboxes: HashMap::new(),
+            done_tx,
+            done_rx,
         }
+    }
+
+    pub fn completion_sender(&self) -> std::sync::mpsc::Sender<(String, String, Vec<String>)> {
+        self.done_tx.clone()
+    }
+
+    /// Drains finished subagent reports, marks them `Completed`, and removes any opt-in worktree.
+    pub fn poll_completions(&mut self, repo_root: &std::path::Path) -> Vec<SubagentRecord> {
+        let mut finished = Vec::new();
+        while let Ok((id, summary, touched)) = self.done_rx.try_recv() {
+            self.inboxes.remove(&id);
+            if let Some(rec) = self.records.get_mut(&id) {
+                if rec.status == SubagentStatus::Running {
+                    rec.status = SubagentStatus::Completed;
+                    rec.summary = summary;
+                    rec.touched_files = touched;
+                    if let Some(wt) = rec.worktree_path.take() {
+                        let _ = remove_git_worktree(repo_root, &wt);
+                    }
+                    finished.push(rec.clone());
+                }
+            }
+        }
+        finished
     }
 
     pub fn attach_inbox(&mut self, id: &str, tx: std::sync::mpsc::Sender<String>) {
@@ -108,7 +137,11 @@ impl SubagentManager {
 
         let worktree_path = if use_worktree {
             let wt = repo_root.join(".synthcode-worktrees").join(&id);
-            let branch = format!("synthcode/{id}");
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let branch = format!("synthcode/{id}-{}-{ts:x}", std::process::id());
             create_git_worktree(repo_root, &branch, &wt)
                 .map_err(|e| SubagentError::Worktree(e.to_string()))?;
             Some(wt)

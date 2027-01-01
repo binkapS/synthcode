@@ -89,6 +89,7 @@ impl Harness {
             let Ok(mut client) = synthcode_mcp::McpClient::spawn(&srv.command, &args) else {
                 continue;
             };
+            let _ = client.initialize();
             if let Ok(list) = client.list_tools() {
                 for t in list {
                     let namespaced = format!("mcp__{server_name}__{}", t.name);
@@ -240,6 +241,17 @@ impl Harness {
         on_event: &mut dyn FnMut(HarnessEvent),
         approve: &mut dyn FnMut(&str, &str, &str) -> bool,
     ) -> String {
+        // Surface any completed subagents and clean up their worktrees.
+        for done in self.subagents.poll_completions(&self.workspace_root) {
+            on_event(HarnessEvent::SubagentEvent {
+                subagent_id: done.id,
+                role: done.role,
+                status: "completed".to_string(),
+                summary: done.summary,
+                touched_files: done.touched_files,
+            });
+        }
+
         // Subagent management tools
         match name {
             "spawn_subagent" => return self.handle_spawn_subagent(args, on_event),
@@ -457,10 +469,12 @@ impl Harness {
                 let child_prompt = rec.prompt.clone();
                 let child_role = rec.role.clone();
                 let shared_locks = self.tool_ctx.locks.clone();
+                let done_tx = self.subagents.completion_sender();
 
                 let _ = std::thread::Builder::new()
                     .name(format!("synthcode-{child_id}"))
                     .spawn(move || {
+                        let mut final_summary = String::new();
                         if let Ok(mut child) = Harness::new(
                             child_cfg,
                             child_ws,
@@ -474,7 +488,11 @@ impl Harness {
                                 &child_prompt,
                                 &cancel,
                                 8,
-                                &mut |_| {},
+                                &mut |evt| {
+                                    if let HarnessEvent::TurnFinished { summary, .. } = evt {
+                                        final_summary = summary;
+                                    }
+                                },
                                 &mut |_, _, _| false,
                             );
                             while let Ok(follow_up) = inbox_rx.recv() {
@@ -485,12 +503,20 @@ impl Harness {
                                     &follow_up,
                                     &cancel,
                                     8,
-                                    &mut |_| {},
+                                    &mut |evt| {
+                                        if let HarnessEvent::TurnFinished { summary, .. } = evt {
+                                            final_summary = summary;
+                                        }
+                                    },
                                     &mut |_, _, _| false,
                                 );
                             }
                             shared_locks.release_owner(&child_id);
                         }
+                        if final_summary.is_empty() {
+                            final_summary = "finished".to_string();
+                        }
+                        let _ = done_tx.send((child_id, final_summary, Vec::new()));
                     });
 
                 on_event(HarnessEvent::SubagentEvent {

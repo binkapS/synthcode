@@ -75,6 +75,14 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let max_steps: usize = pargs.opt_value_from_str("--max-steps")?.unwrap_or(16);
 
     let rest = pargs.finish();
+    if let Some(unknown) = rest
+        .iter()
+        .map(|s| s.to_string_lossy())
+        .find(|s| s.starts_with("--"))
+    {
+        eprintln!("unknown flag '{unknown}' (run with --help for usage)");
+        return Ok(1);
+    }
     let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut cfg = Config::load(&workspace)?;
     if read_only {
@@ -193,10 +201,9 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                         ) else {
                             return;
                         };
-                        let cancel = AtomicBool::new(false);
-                        let pending_approval: std::sync::Arc<
-                            std::sync::Mutex<Option<(String, synthcode_channels::ApprovalDecision)>>,
-                        > = std::sync::Arc::new(std::sync::Mutex::new(None));
+                        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+                        let mut allowed_session_tools: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
                         loop {
                             let next = worker_queue.lock().expect("cmd queue").drain(..).collect::<Vec<_>>();
                             if next.is_empty() {
@@ -208,24 +215,37 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                                     synthcode_channels::HarnessCommand::SubmitPrompt { text, .. } => {
                                         cancel.store(false, std::sync::atomic::Ordering::Relaxed);
                                         let q_ref = std::sync::Arc::clone(&worker_queue);
-                                        let appr_ref = std::sync::Arc::clone(&pending_approval);
+                                        let cancel_ref = std::sync::Arc::clone(&cancel);
                                         harness.run_turn(
                                             &text,
-                                            &cancel,
+                                            &cancel_ref,
                                             max_steps,
                                             &mut |evt| worker_hub.push_event(evt),
-                                            &mut |call_id, _tool, _preview| {
+                                            &mut |call_id, tool, _preview| {
+                                                if allowed_session_tools.contains(tool) {
+                                                    return true;
+                                                }
                                                 // Wait up to 60s for WebUI Allow/Deny command.
                                                 for _ in 0..1200 {
-                                                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                                    if cancel_ref.load(std::sync::atomic::Ordering::Relaxed) {
                                                         return false;
                                                     }
                                                     let mut q = q_ref.lock().expect("cmd queue");
+                                                    if let Some(pos) = q.iter().position(|c| matches!(c, synthcode_channels::HarnessCommand::CancelTurn)) {
+                                                        q.remove(pos);
+                                                        cancel_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                                                        return false;
+                                                    }
                                                     if let Some(pos) = q.iter().position(|c| matches!(c, synthcode_channels::HarnessCommand::ApproveToolCall { call_id: cid, .. } if cid == call_id)) {
                                                         if let synthcode_channels::HarnessCommand::ApproveToolCall { decision, .. } = q.remove(pos) {
-                                                            let allowed = !matches!(decision, synthcode_channels::ApprovalDecision::Deny { .. });
-                                                            *appr_ref.lock().expect("approval") = Some((call_id.to_string(), decision));
-                                                            return allowed;
+                                                            return match decision {
+                                                                synthcode_channels::ApprovalDecision::AllowOnce => true,
+                                                                synthcode_channels::ApprovalDecision::AllowSession => {
+                                                                    allowed_session_tools.insert(tool.to_string());
+                                                                    true
+                                                                }
+                                                                synthcode_channels::ApprovalDecision::Deny { .. } => false,
+                                                            };
                                                         }
                                                     }
                                                     drop(q);
@@ -240,10 +260,9 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                                     }
                                     synthcode_channels::HarnessCommand::Undo { .. } => {
                                         match harness.tool_ctx.snapshots.undo_last() {
-                                            Ok(path) => worker_hub.push_event(HarnessEvent::Error {
-                                                code: "undo_ok".to_string(),
-                                                message: format!("Reverted {}", path.display()),
-                                                recoverable: true,
+                                            Ok(path) => worker_hub.push_event(HarnessEvent::DiffUpdated {
+                                                path: path.display().to_string(),
+                                                unified_diff: "(reverted to previous snapshot)".to_string(),
                                             }),
                                             Err(e) => worker_hub.push_event(HarnessEvent::Error {
                                                 code: "undo_err".to_string(),
@@ -532,12 +551,16 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let mut harness = Harness::new(cfg, workspace, provider.as_deref(), model.as_deref())?;
     let cancel = AtomicBool::new(false);
     let json_mode = format == "json";
+    let mut had_error = false;
 
     harness.run_turn(
         &prompt,
         &cancel,
         max_steps,
         &mut |evt| {
+            if matches!(evt, HarnessEvent::Error { .. }) {
+                had_error = true;
+            }
             if json_mode {
                 if let Ok(line) = serde_json::to_string(&evt) {
                     println!("{line}");
@@ -593,7 +616,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         },
     );
 
-    Ok(0)
+    if had_error { Ok(1) } else { Ok(0) }
 }
 
 #[cfg(any(feature = "tui", feature = "gui"))]
@@ -625,6 +648,8 @@ fn spawn_harness_worker(
                 }
             };
             let cancel = AtomicBool::new(false);
+            let mut allowed_session_tools: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             while let Ok(cmd) = core.cmd_rx.recv() {
                 match cmd {
                     synthcode_channels::HarnessCommand::SubmitPrompt { text, .. } => {
@@ -637,7 +662,10 @@ fn spawn_harness_worker(
                             &mut |evt| {
                                 let _ = tx.send(evt);
                             },
-                            &mut |call_id, _tool, _preview| {
+                            &mut |call_id, tool, _preview| {
+                                if allowed_session_tools.contains(tool) {
+                                    return true;
+                                }
                                 // Wait for Allow/Deny response from frontend.
                                 while let Ok(reply) = core.cmd_rx.recv() {
                                     match reply {
@@ -645,10 +673,14 @@ fn spawn_harness_worker(
                                             call_id: cid,
                                             decision,
                                         } if cid == call_id => {
-                                            return !matches!(
-                                                decision,
-                                                synthcode_channels::ApprovalDecision::Deny { .. }
-                                            );
+                                            return match decision {
+                                                synthcode_channels::ApprovalDecision::AllowOnce => true,
+                                                synthcode_channels::ApprovalDecision::AllowSession => {
+                                                    allowed_session_tools.insert(tool.to_string());
+                                                    true
+                                                }
+                                                synthcode_channels::ApprovalDecision::Deny { .. } => false,
+                                            };
                                         }
                                         synthcode_channels::HarnessCommand::CancelTurn => {
                                             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -665,15 +697,21 @@ fn spawn_harness_worker(
                         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                     synthcode_channels::HarnessCommand::Undo { .. } => {
-                        let msg = match harness.tool_ctx.snapshots.undo_last() {
-                            Ok(p) => format!("Reverted {}", p.display()),
-                            Err(e) => format!("undo failed: {e}"),
-                        };
-                        let _ = core.event_tx.send(HarnessEvent::Error {
-                            code: "undo".to_string(),
-                            message: msg,
-                            recoverable: true,
-                        });
+                        match harness.tool_ctx.snapshots.undo_last() {
+                            Ok(p) => {
+                                let _ = core.event_tx.send(HarnessEvent::DiffUpdated {
+                                    path: p.display().to_string(),
+                                    unified_diff: "(reverted to previous snapshot)".to_string(),
+                                });
+                            }
+                            Err(e) => {
+                                let _ = core.event_tx.send(HarnessEvent::Error {
+                                    code: "undo".to_string(),
+                                    message: format!("undo failed: {e}"),
+                                    recoverable: true,
+                                });
+                            }
+                        }
                     }
                     synthcode_channels::HarnessCommand::SetMode { mode } => {
                         harness.mode = match mode {

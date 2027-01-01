@@ -480,6 +480,23 @@ pub fn serve_blocking(
                 let _ = req.respond(resp);
             }
             ("POST", "/api/command") => {
+                let origin_ok = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("Origin"))
+                    .is_none_or(|h| {
+                        let o = h.value.as_str();
+                        o.starts_with("http://127.0.0.1")
+                            || o.starts_with("http://localhost")
+                            || o.starts_with("http://[::1]")
+                    });
+                if !origin_ok {
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(r#"{"ok":false,"error":"origin rejected"}"#)
+                            .with_status_code(403),
+                    );
+                    continue;
+                }
                 let supplied = req
                     .headers()
                     .iter()
