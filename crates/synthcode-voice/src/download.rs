@@ -159,3 +159,35 @@ pub fn download_phonon_model(
     }
     Ok(downloaded)
 }
+
+/// Downloads Moonshine ONNX STT model files (`base` default or `tiny`) from Hugging Face.
+pub fn download_moonshine_model(
+    paths: &VoicePaths,
+    preset: &str,
+    offline: bool,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<Vec<PathBuf>, CacheError> {
+    let normalized = preset.strip_prefix("moonshine-").unwrap_or(preset);
+    let repo = match normalized {
+        "tiny" => "UsefulSensors/moonshine-tiny",
+        _ => "UsefulSensors/moonshine-base",
+    };
+    let dest_dir = paths.moonshine_preset_dir(normalized);
+    fs::create_dir_all(&dest_dir)?;
+
+    let mut downloaded = Vec::new();
+    for (remote, local) in [
+        ("onnx/encoder_model.onnx", "encoder_model.onnx"),
+        ("onnx/decoder_model_merged.onnx", "decoder_model_merged.onnx"),
+        ("tokenizer.json", "tokenizer.json"),
+    ] {
+        let dest = dest_dir.join(local);
+        if dest.exists() {
+            downloaded.push(dest);
+            continue;
+        }
+        let url = hf_resolve_url(repo, remote);
+        downloaded.push(download_file(&url, &dest, offline, None, on_progress)?);
+    }
+    Ok(downloaded)
+}

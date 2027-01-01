@@ -20,6 +20,7 @@ USAGE:
   synthcode voice list [--group us|uk|character|custom] [--query <TEXT>]
   synthcode voice info
   synthcode voice download [--voice <NAME>]
+  synthcode voice download-stt [--model <base|tiny>]
   synthcode voice test [--voice <NAME>] [--out <PATH>] <TEXT...>
   synthcode voice listen
   synthcode voice normalize <TEXT...>
@@ -190,6 +191,24 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                         let state = if v.cached { "cached" } else { "remote" };
                         println!("{mark} {:<28} {:<10} {:<10} {state}", v.id, format!("{:?}", v.group), format!("{:?}", v.gender));
                     }
+                }
+                "download-stt" => {
+                    let preset = model
+                        .as_deref()
+                        .unwrap_or(&cfg.voice.stt_model);
+                    let files = download::download_moonshine_model(
+                        &paths,
+                        preset,
+                        cfg.voice.offline,
+                        &mut |done, total| {
+                            if let Some(t) = total {
+                                eprint!("\r[moonshine:{preset}] {done}/{t} bytes");
+                            } else {
+                                eprint!("\r[moonshine:{preset}] {done} bytes");
+                            }
+                        },
+                    )?;
+                    eprintln!("\nDownloaded {} Moonshine file(s) to {}", files.len(), paths.moonshine_preset_dir(preset).display());
                 }
                 "download" => {
                     let target_voice = voice_name
