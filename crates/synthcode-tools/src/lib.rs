@@ -47,6 +47,10 @@ pub struct ToolOutput {
     pub text: String,
     pub diff: Option<String>,
     pub changed_files: Vec<String>,
+    /// Per-file unified diffs. When non-empty, each entry is (path, diff) and
+    /// `diff` may contain a combined diff for backward compatibility.
+    #[serde(default)]
+    pub file_diffs: Vec<(String, String)>,
 }
 
 impl ToolOutput {
@@ -56,6 +60,7 @@ impl ToolOutput {
             text: text.into(),
             diff: None,
             changed_files: Vec::new(),
+            file_diffs: Vec::new(),
         }
     }
 
@@ -63,8 +68,25 @@ impl ToolOutput {
         Self {
             ok: true,
             text: text.into(),
-            diff: Some(diff),
-            changed_files: vec![changed_file],
+            diff: Some(diff.clone()),
+            changed_files: vec![changed_file.clone()],
+            file_diffs: vec![(changed_file, diff)],
+        }
+    }
+
+    /// Returns per-file diffs. Falls back to pairing the combined `diff` with
+    /// every `changed_files` entry for legacy outputs.
+    pub fn per_file_diffs(&self) -> Vec<(String, String)> {
+        if !self.file_diffs.is_empty() {
+            return self.file_diffs.clone();
+        }
+        match &self.diff {
+            Some(d) => self
+                .changed_files
+                .iter()
+                .map(|p| (p.clone(), d.clone()))
+                .collect(),
+            None => Vec::new(),
         }
     }
 }
@@ -445,6 +467,7 @@ fn apply_patch_tool(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, T
     // Phase 2: write atomically; roll back already-written files on error.
     let mut changed_files = Vec::new();
     let mut combined_diff = String::new();
+    let mut file_diffs: Vec<(String, String)> = Vec::new();
     let mut written_backups: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     for (path, rel, old, new) in changed {
         if let Err(e) = atomic_write(&path, new.as_bytes()) {
@@ -455,7 +478,9 @@ fn apply_patch_tool(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, T
             return Err(e.into());
         }
         written_backups.push((path, old.clone().into_bytes()));
-        combined_diff.push_str(&unified_diff(&rel, &old, &new));
+        let fd = unified_diff(&rel, &old, &new);
+        combined_diff.push_str(&fd);
+        file_diffs.push((rel.clone(), fd));
         changed_files.push(rel);
     }
     ctx.locks.release_owner(&ctx.owner_id);
@@ -469,6 +494,7 @@ fn apply_patch_tool(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, T
         ),
         diff: Some(combined_diff),
         changed_files,
+        file_diffs,
     })
 }
 
@@ -773,6 +799,7 @@ pub fn run_command_with_cancel(
             text,
             diff: None,
             changed_files: Vec::new(),
+            file_diffs: Vec::new(),
         });
     }
     if timed_out {
@@ -786,6 +813,7 @@ pub fn run_command_with_cancel(
             text,
             diff: None,
             changed_files: Vec::new(),
+            file_diffs: Vec::new(),
         });
     }
 
@@ -797,6 +825,7 @@ pub fn run_command_with_cancel(
         text: format!("[exit {code}]\n{combined}"),
         diff: None,
         changed_files: Vec::new(),
+        file_diffs: Vec::new(),
     })
 }
 
@@ -857,6 +886,7 @@ fn git_ops(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, ToolError> {
             None
         },
         changed_files: Vec::new(),
+        file_diffs: Vec::new(),
     })
 }
 
@@ -865,21 +895,53 @@ fn undo_edit(ctx: &mut ToolContext, args: &Value) -> Result<ToolOutput, ToolErro
         .get("scope")
         .and_then(Value::as_str)
         .unwrap_or("last_edit");
-    match scope {
-        "last_turn" => {
-            let paths = ctx.snapshots.undo_turn(ctx.turn_id)?;
-            let names: Vec<String> = paths
-                .iter()
-                .map(|p| display_rel(&ctx.workspace_root, p))
-                .collect();
-            Ok(ToolOutput::ok(format!("Reverted: {}", names.join(", "))))
-        }
-        _ => {
-            let path = ctx.snapshots.undo_last()?;
-            let rel = display_rel(&ctx.workspace_root, &path);
-            Ok(ToolOutput::ok(format!("Reverted: {rel}")))
+
+    let entries = match scope {
+        "last_turn" => ctx.snapshots.undo_turn_detailed(ctx.turn_id)?,
+        _ => vec![ctx.snapshots.undo_last_detailed()?],
+    };
+
+    let mut names: Vec<String> = Vec::new();
+    let mut changed_files: Vec<String> = Vec::new();
+    let mut combined_diff = String::new();
+    let mut file_diffs: Vec<(String, String)> = Vec::new();
+
+    for entry in entries {
+        let rel = display_rel(&ctx.workspace_root, &entry.path);
+        names.push(rel.clone());
+        changed_files.push(rel.clone());
+
+        let before = entry
+            .before_bytes
+            .as_deref()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        let after = entry
+            .after_bytes
+            .as_deref()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        let diff = unified_diff(&rel, &before, &after);
+        if !diff.is_empty() {
+            combined_diff.push_str(&diff);
+            file_diffs.push((rel, diff));
+        } else {
+            // Still report the file as changed even if diff rendering is empty.
+            file_diffs.push((rel, String::new()));
         }
     }
+
+    Ok(ToolOutput {
+        ok: true,
+        text: format!("Reverted: {}", names.join(", ")),
+        diff: if combined_diff.is_empty() {
+            None
+        } else {
+            Some(combined_diff)
+        },
+        changed_files,
+        file_diffs,
+    })
 }
 
 fn is_ignored_dir(path: &Path) -> bool {
@@ -1308,6 +1370,74 @@ mod tests {
         let out2 = execute_tool(&mut ctx2, "run_command", &json!({"command": "printf '\\377\\376\\001'"})).unwrap();
         assert!(out2.text.contains("non-utf8 output") || out2.text.contains("exit"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_patch_returns_per_file_diffs() {
+        let dir = temp_workspace("patch_per_file_diffs");
+        let mut ctx = ToolContext::new(dir.clone(), "main");
+        fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        fs::write(dir.join("b.txt"), "alpha\nbeta\n").unwrap();
+        let patch = "\
+--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n\
+--- a/b.txt\n+++ b/b.txt\n@@ -1,2 +1,2 @@\n alpha\n-beta\n+BETA\n";
+        let out = execute_tool(&mut ctx, "apply_patch", &json!({"patch": patch})).unwrap();
+        assert!(out.ok);
+        assert_eq!(out.changed_files.len(), 2);
+        assert_eq!(out.file_diffs.len(), 2);
+        assert_eq!(out.file_diffs[0].0, "a.txt");
+        assert_eq!(out.file_diffs[1].0, "b.txt");
+        assert!(out.file_diffs[0].1.contains("-two"));
+        assert!(out.file_diffs[0].1.contains("+TWO"));
+        assert!(!out.file_diffs[0].1.contains("BETA"), "a.txt diff must not contain b.txt changes");
+        assert!(out.file_diffs[1].1.contains("-beta"));
+        assert!(out.file_diffs[1].1.contains("+BETA"));
+        assert!(!out.file_diffs[1].1.contains("TWO"), "b.txt diff must not contain a.txt changes");
+        // combined diff remains available for backward compat
+        let combined = out.diff.as_ref().unwrap();
+        assert!(combined.contains("a.txt"));
+        assert!(combined.contains("b.txt"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_edit_returns_diff_and_changed_files() {
+        let dir = temp_workspace("undo_diff");
+        let mut ctx = ToolContext::new(dir.clone(), "main");
+        execute_tool(&mut ctx, "write_file", &json!({"path":"f.txt","content":"hello\n"})).unwrap();
+        execute_tool(&mut ctx, "edit_file", &json!({"path":"f.txt","target":"hello","replacement":"bye"})).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), "bye\n");
+
+        let out = execute_tool(&mut ctx, "undo_edit", &json!({"scope":"last_edit"})).unwrap();
+        assert!(out.ok);
+        assert_eq!(out.changed_files, vec!["f.txt".to_string()]);
+        let diff = out.diff.as_ref().expect("undo should produce a diff");
+        // undo reverses the edit: before undo file had "bye", after undo has "hello"
+        assert!(diff.contains("-bye"), "diff should show removed bye: {diff}");
+        assert!(diff.contains("+hello"), "diff should show added hello: {diff}");
+        assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), "hello\n");
+        assert_eq!(out.file_diffs.len(), 1);
+        assert_eq!(out.file_diffs[0].0, "f.txt");
+
+        // undo_turn across multiple files
+        let mut ctx2 = ToolContext::new(dir.clone(), "main2");
+        execute_tool(&mut ctx2, "write_file", &json!({"path":"a.txt","content":"a1\n"})).unwrap();
+        execute_tool(&mut ctx2, "write_file", &json!({"path":"b.txt","content":"b1\n"})).unwrap();
+        ctx2.turn_id = 2;
+        execute_tool(&mut ctx2, "edit_file", &json!({"path":"a.txt","target":"a1","replacement":"a2"})).unwrap();
+        execute_tool(&mut ctx2, "edit_file", &json!({"path":"b.txt","target":"b1","replacement":"b2"})).unwrap();
+        let out2 = execute_tool(&mut ctx2, "undo_edit", &json!({"scope":"last_turn"})).unwrap();
+        assert!(out2.ok);
+        assert_eq!(out2.changed_files.len(), 2);
+        assert!(out2.changed_files.contains(&"a.txt".to_string()));
+        assert!(out2.changed_files.contains(&"b.txt".to_string()));
+        let combined = out2.diff.as_ref().expect("undo_turn should produce diff");
+        assert!(combined.contains("-a2") && combined.contains("+a1"));
+        assert!(combined.contains("-b2") && combined.contains("+b1"));
+        assert_eq!(out2.file_diffs.len(), 2);
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "a1\n");
+        assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "b1\n");
         let _ = fs::remove_dir_all(&dir);
     }
 }

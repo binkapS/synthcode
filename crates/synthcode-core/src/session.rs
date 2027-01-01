@@ -41,10 +41,33 @@ pub fn is_valid_session_id(id: &str) -> bool {
 }
 
 pub fn append_entry(session_id: &str, kind: &str, text: &str) -> std::io::Result<()> {
+    if !is_valid_session_id(session_id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid session id '{session_id}'"),
+        ));
+    }
     let dir = sessions_dir();
     fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
     let path = dir.join(format!("{session_id}.jsonl"));
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
     let entry = SessionEntry {
         timestamp_secs: SystemTime::now()
             .duration_since(UNIX_EPOCH)

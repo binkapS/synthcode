@@ -24,6 +24,22 @@ You are synthcode, a minimal, precise code-editing assistant. \
 Read before editing, make minimal atomic edits, verify changes with tools, \
 and delegate parallel or isolated exploration to subagents when helpful.";
 
+fn journal_entry(session_id: &str, kind: &str, text: &str) {
+    let redacted = redact_secrets(text);
+    if let Err(e) = session::append_entry(session_id, kind, &redacted) {
+        eprintln!("synthcode: failed to journal {kind} entry: {e}");
+    }
+}
+
+fn bounded_journal_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push_str("... [truncated]");
+    out
+}
+
 pub struct Harness {
     pub config: Config,
     pub workspace_root: PathBuf,
@@ -306,7 +322,7 @@ impl Harness {
         let mut stats = TurnStats::default();
 
         on_event(HarnessEvent::TurnStarted { turn_id });
-        let _ = session::append_entry(&self.session_id, "user", prompt);
+        journal_entry(&self.session_id, "user", prompt);
         self.messages.push(ChatMessage::user(prompt));
 
         #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
@@ -377,7 +393,7 @@ impl Harness {
             stats.completion_tokens += resp.completion_tokens;
 
             if !resp.text.is_empty() {
-                let _ = session::append_entry(&self.session_id, "assistant", &resp.text);
+                journal_entry(&self.session_id, "assistant", &resp.text);
             }
             self.messages.push(ChatMessage::assistant(
                 resp.text.clone(),
@@ -399,14 +415,27 @@ impl Harness {
             let mut tool_iter = resp.tool_calls.into_iter();
             while let Some(tc) = tool_iter.next() {
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    let cancelled_text = "error: cancelled by user".to_string();
+                    journal_entry(&self.session_id, "tool_call", &format!("{}({})", tc.name, tc.arguments));
+                    journal_entry(
+                        &self.session_id,
+                        "tool_result",
+                        &bounded_journal_text(&cancelled_text, 2000),
+                    );
                     self.messages.push(ChatMessage::tool_result(
                         tc.id.clone(),
-                        "error: cancelled by user".to_string(),
+                        cancelled_text.clone(),
                     ));
                     for remaining in tool_iter {
+                        journal_entry(&self.session_id, "tool_call", &format!("{}({})", remaining.name, remaining.arguments));
+                        journal_entry(
+                            &self.session_id,
+                            "tool_result",
+                            &bounded_journal_text(&cancelled_text, 2000),
+                        );
                         self.messages.push(ChatMessage::tool_result(
                             remaining.id,
-                            "error: cancelled by user".to_string(),
+                            cancelled_text.clone(),
                         ));
                     }
                     cancelled_mid_tools = true;
@@ -414,6 +443,7 @@ impl Harness {
                 }
                 stats.tool_calls += 1;
                 let summary = redact_secrets(&format!("{}({})", tc.name, tc.arguments));
+                journal_entry(&self.session_id, "tool_call", &format!("{}({})", tc.name, tc.arguments));
                 on_event(HarnessEvent::ToolRequested {
                     call_id: tc.id.clone(),
                     tool: tc.name.clone(),
@@ -423,6 +453,11 @@ impl Harness {
 
                 let result_text =
                     self.dispatch_tool(&tc.id, &tc.name, &tc.arguments, cancel, on_event, approve);
+                journal_entry(
+                    &self.session_id,
+                    "tool_result",
+                    &bounded_journal_text(&result_text, 2000),
+                );
                 self.messages
                     .push(ChatMessage::tool_result(tc.id, result_text));
             }
@@ -725,12 +760,19 @@ impl Harness {
 
         match tool_result {
             Ok(out) => {
-                if let Some(diff) = &out.diff {
-                    for path in &out.changed_files {
-                        on_event(HarnessEvent::DiffUpdated {
-                            path: path.clone(),
-                            unified_diff: diff.clone(),
-                        });
+                let per_file = out.per_file_diffs();
+                if per_file.is_empty() {
+                    if let Some(diff) = &out.diff {
+                        for path in &out.changed_files {
+                            on_event(HarnessEvent::DiffUpdated {
+                                path: path.clone(),
+                                unified_diff: diff.clone(),
+                            });
+                        }
+                    }
+                } else {
+                    for (path, unified_diff) in per_file {
+                        on_event(HarnessEvent::DiffUpdated { path, unified_diff });
                     }
                 }
                 let safe_text = redact_secrets(&out.text);
@@ -1324,5 +1366,45 @@ data: {\"type\":\"message_stop\"}\n";
             )
             .unwrap_err();
         assert!(matches!(err, subagents::SubagentError::MaxDepth(1)));
+    }
+
+    #[test]
+    fn session_append_entry_rejects_invalid_id() {
+        let err = crate::session::append_entry("../x", "user", "hi").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn journal_entry_redacts_and_records_tool_entries() {
+        // Use a unique env var value that redact_secrets will catch.
+        let secret = "supersecret-test-value-123456";
+        unsafe { std::env::set_var("SYNTHCODE_TEST_FAKE_TOKEN", secret); }
+        let sid = format!("testjournal-{}-{}", std::process::id(), std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        // journal user/call/result
+        journal_entry(&sid, "user", &format!("my token is {secret}"));
+        journal_entry(&sid, "tool_call", &format!("run_command({{\"cmd\":\"echo {secret}\"}})"));
+        journal_entry(&sid, "tool_result", &bounded_journal_text(&format!("output {secret}"), 2000));
+
+        let path = crate::session::sessions_dir().join(format!("{sid}.jsonl"));
+        let content = std::fs::read_to_string(&path).expect("session file written");
+        assert!(!content.contains(secret), "secret must be redacted from session journal");
+        assert!(content.contains("[REDACTED]"));
+        assert!(content.contains("\"kind\":\"user\""));
+        assert!(content.contains("\"kind\":\"tool_call\""));
+        assert!(content.contains("\"kind\":\"tool_result\""));
+
+        // cleanup
+        let _ = std::fs::remove_file(&path);
+        unsafe { std::env::remove_var("SYNTHCODE_TEST_FAKE_TOKEN"); }
+    }
+
+    #[test]
+    fn bounded_journal_text_truncates() {
+        let s = "x".repeat(50);
+        let out = bounded_journal_text(&s, 10);
+        assert!(out.starts_with("xxxxxxxxxx"));
+        assert!(out.contains("[truncated]"));
+        assert!(bounded_journal_text("short", 10) == "short");
     }
 }

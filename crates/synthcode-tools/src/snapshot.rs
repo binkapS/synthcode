@@ -27,6 +27,15 @@ pub struct FileSnapshot {
     pub previous_bytes: Option<Vec<u8>>,
 }
 
+#[derive(Debug, Clone)]
+pub struct UndoEntry {
+    pub path: PathBuf,
+    /// File content before undo was applied.
+    pub before_bytes: Option<Vec<u8>>,
+    /// File content after undo was applied (restored snapshot).
+    pub after_bytes: Option<Vec<u8>>,
+}
+
 /// In-memory snapshot stack supporting single-edit and turn-level undo.
 #[derive(Debug, Default)]
 pub struct SnapshotStore {
@@ -49,25 +58,69 @@ impl SnapshotStore {
     }
 
     pub fn undo_last(&mut self) -> Result<PathBuf, SnapshotError> {
+        Ok(self.undo_last_detailed()?.path)
+    }
+
+    pub fn undo_last_detailed(&mut self) -> Result<UndoEntry, SnapshotError> {
         let snap = self.stack.pop().ok_or(SnapshotError::NothingToUndo)?;
+        let before_bytes = if snap.path.exists() {
+            Some(fs::read(&snap.path)?)
+        } else {
+            None
+        };
         restore_snapshot(&snap)?;
-        Ok(snap.path)
+        Ok(UndoEntry {
+            path: snap.path,
+            before_bytes,
+            after_bytes: snap.previous_bytes,
+        })
     }
 
     pub fn undo_turn(&mut self, turn_id: u64) -> Result<Vec<PathBuf>, SnapshotError> {
-        let mut restored = Vec::new();
+        Ok(self
+            .undo_turn_detailed(turn_id)?
+            .into_iter()
+            .map(|e| e.path)
+            .collect())
+    }
+
+    pub fn undo_turn_detailed(&mut self, turn_id: u64) -> Result<Vec<UndoEntry>, SnapshotError> {
+        let mut entries: Vec<UndoEntry> = Vec::new();
+        let mut seen: HashMap<PathBuf, usize> = HashMap::new();
         while let Some(last) = self.stack.last() {
             if last.turn_id != turn_id {
                 break;
             }
             let snap = self.stack.pop().unwrap();
+            let before_bytes = if snap.path.exists() {
+                Some(fs::read(&snap.path)?)
+            } else {
+                None
+            };
             restore_snapshot(&snap)?;
-            restored.push(snap.path);
+            let after_bytes = if snap.path.exists() {
+                Some(fs::read(&snap.path)?)
+            } else {
+                None
+            };
+            if let Some(&idx) = seen.get(&snap.path) {
+                // Earlier snapshot for same path; keep original "before" (most recent state)
+                // but update "after" to the net restored state.
+                entries[idx].after_bytes = after_bytes;
+            } else {
+                seen.insert(snap.path.clone(), entries.len());
+                entries.push(UndoEntry {
+                    path: snap.path,
+                    before_bytes,
+                    after_bytes,
+                });
+            }
         }
-        if restored.is_empty() {
+        if entries.is_empty() {
             return Err(SnapshotError::NothingToUndo);
         }
-        Ok(restored)
+        entries.reverse();
+        Ok(entries)
     }
 
     pub fn len(&self) -> usize {
