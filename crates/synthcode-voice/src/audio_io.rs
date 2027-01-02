@@ -32,6 +32,10 @@ pub fn play_pcm_i16(
     sample_rate: u32,
     cancel: &AtomicBool,
 ) -> Result<(), VoiceError> {
+    if samples.is_empty() || cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
+
     let host = cpal::default_host();
     let device = host
         .default_output_device()
@@ -88,6 +92,10 @@ pub fn record_mono_f32(
     max_duration: Duration,
     cancel: &AtomicBool,
 ) -> Result<(Vec<f32>, u32), VoiceError> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok((Vec::new(), 0));
+    }
+
     let host = cpal::default_host();
     let device = host
         .default_input_device()

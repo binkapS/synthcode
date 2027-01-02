@@ -8,6 +8,9 @@ use synthcode_config::{Config, PermissionMode};
 use synthcode_core::{Harness, session};
 use synthcode_voice::{cache::VoicePaths, catalog, download, filter::normalize_for_speech};
 
+#[cfg(any(test, feature = "tui", feature = "gui", feature = "webui"))]
+mod voice_runtime;
+
 const HELP: &str = "\
 synthcode — minimal Rust code-editing harness (Apache-2.0)
 
@@ -201,7 +204,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                     .name("synthcode-serve-core".to_string())
                     .spawn(move || {
                         let mut harness = match Harness::new(
-                            worker_cfg,
+                            worker_cfg.clone(),
                             worker_ws,
                             worker_provider.as_deref(),
                             worker_model.as_deref(),
@@ -216,6 +219,12 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                                 return;
                             }
                         };
+                        let mut voice_rt = voice_runtime::VoiceRuntime::new(
+                            voice_runtime::VoiceRuntimeMode::WebUiStream,
+                            &worker_cfg,
+                            VoicePaths::default_locations(),
+                            voice_runtime::EventEmitter::from_hub(worker_hub.clone()),
+                        );
                         let cancel = worker_cancel;
                         let mut allowed_session_tools: std::collections::HashSet<String> =
                             std::collections::HashSet::new();
@@ -302,23 +311,6 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                                             }),
                                         }
                                     }
-                                    synthcode_channels::HarnessCommand::SetMode { mode } => {
-                                        harness.mode = match mode {
-                                            synthcode_channels::Mode::ReadOnly => PermissionMode::ReadOnly,
-                                            synthcode_channels::Mode::Ask => PermissionMode::Ask,
-                                            synthcode_channels::Mode::AutoEdit => PermissionMode::AutoEdit,
-                                            synthcode_channels::Mode::Trusted => PermissionMode::Trusted,
-                                        };
-                                    }
-                                    synthcode_channels::HarnessCommand::SetProvider { provider_id, model } => {
-                                        if let Err(e) = harness.set_provider(&provider_id, model.as_deref()) {
-                                            worker_hub.push_event(HarnessEvent::Error {
-                                                code: "provider_err".to_string(),
-                                                message: e.to_string(),
-                                                recoverable: true,
-                                            });
-                                        }
-                                    }
                                     synthcode_channels::HarnessCommand::StopSubagent { subagent_id } => {
                                         if let Ok(rec) = harness.subagents.stop(&harness.workspace_root, &subagent_id) {
                                             worker_hub.push_event(HarnessEvent::SubagentEvent {
@@ -330,68 +322,13 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                                             });
                                         }
                                     }
-                                    synthcode_channels::HarnessCommand::NewSession => {
-                                        harness.session_id = session::new_session_id();
-                                    }
-                                    synthcode_channels::HarnessCommand::SelectVoice { voice_id } => {
-                                        worker_hub.push_event(unsupported_command_event(
-                                            "select_voice",
-                                            &format!(
-                                                "voice engine not loaded in this worker; selection '{voice_id}' was not applied (no hot-swap backend)"
-                                            ),
-                                        ));
-                                    }
-                                    synthcode_channels::HarnessCommand::SetVoice { .. } => {
-                                        worker_hub.push_event(unsupported_command_event(
-                                            "set_voice",
-                                            "voice engine not loaded in this worker; set_voice not applied",
-                                        ));
-                                    }
-                                    synthcode_channels::HarnessCommand::DownloadVoice { voice_id } => {
-                                        worker_hub.push_event(unsupported_command_event(
-                                            "download_voice",
-                                            &format!(
-                                                "voice download is not wired in this worker; run `synthcode voice download --voice {voice_id}`"
-                                            ),
-                                        ));
-                                    }
-                                    synthcode_channels::HarnessCommand::SpeakText { .. } => {
-                                        worker_hub.push_event(unsupported_command_event(
-                                            "speak_text",
-                                            "TTS engine not loaded in this worker; speak_text unavailable",
-                                        ));
-                                    }
-                                    synthcode_channels::HarnessCommand::StopSpeech => {
-                                        worker_hub.push_event(unsupported_command_event(
-                                            "stop_speech",
-                                            "no active TTS playback in this worker; stop_speech unavailable",
-                                        ));
-                                    }
-                                    synthcode_channels::HarnessCommand::StartListening => {
-                                        worker_hub.push_event(unsupported_command_event(
-                                            "start_listening",
-                                            "STT/audio capture not wired in this worker; start_listening unavailable",
-                                        ));
-                                    }
-                                    synthcode_channels::HarnessCommand::StopListening => {
-                                        worker_hub.push_event(unsupported_command_event(
-                                            "stop_listening",
-                                            "STT/audio capture not wired in this worker; stop_listening unavailable",
-                                        ));
-                                    }
-                                    synthcode_channels::HarnessCommand::LoadSession { session_id } => {
-                                        worker_hub.push_event(unsupported_command_event(
-                                            "load_session",
-                                            &format!(
-                                                "session resume is not wired into the running worker (requested '{session_id}'); use `synthcode resume {session_id}`"
-                                            ),
-                                        ));
-                                    }
-                                    _ => {
-                                        worker_hub.push_event(unsupported_command_event(
-                                            "command",
-                                            "unhandled command in this worker",
-                                        ));
+                                    other => {
+                                        if !voice_rt.handle(&other, &mut harness) {
+                                            worker_hub.push_event(unsupported_command_event(
+                                                "command",
+                                                "unhandled command in this worker",
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -780,6 +717,13 @@ fn spawn_harness_worker(
     std::thread::Builder::new()
         .name("synthcode-core-worker".to_string())
         .spawn(move || {
+            let event_emitter = voice_runtime::EventEmitter::from_sender(core.event_tx.clone());
+            let mut voice_rt = voice_runtime::VoiceRuntime::new(
+                voice_runtime::VoiceRuntimeMode::LocalPlayback,
+                &cfg,
+                VoicePaths::default_locations(),
+                event_emitter,
+            );
             let mut harness = match Harness::new(
                 cfg,
                 workspace,
@@ -839,8 +783,8 @@ fn spawn_harness_worker(
                         let q_rx_ref = &q_rx;
                         let cancel_ref = std::sync::Arc::clone(&cancel);
                         // Commands that arrive while an approval is pending are drained
-                        // here; they are re-queued after the turn returns so the outer
-                        // command loop still applies them (mode/provider/voice/session).
+                        // here; apply them through the shared runtime after the turn so
+                        // mode/provider/voice/session commands are not dropped.
                         let mut deferred: Vec<synthcode_channels::HarnessCommand> = Vec::new();
                         harness.run_turn(
                             &text,
@@ -874,7 +818,7 @@ fn spawn_harness_worker(
                                             return false;
                                         }
                                         // Unrelated commands are drained here (not dropped)
-                                        // and re-queued after the turn returns.
+                                        // and handled after the turn returns.
                                         other => {
                                             deferred.push(other);
                                         }
@@ -884,8 +828,11 @@ fn spawn_harness_worker(
                             },
                         );
                         for cmd in deferred {
-                            if q_tx.send(cmd).is_err() {
-                                break;
+                            if !voice_rt.handle(&cmd, &mut harness) {
+                                let _ = core.event_tx.send(unsupported_command_event(
+                                    "command",
+                                    "unhandled command in this worker",
+                                ));
                             }
                         }
                         restore_mode(&mut harness, prev_mode, override_active);
@@ -910,23 +857,6 @@ fn spawn_harness_worker(
                             }
                         }
                     }
-                    synthcode_channels::HarnessCommand::SetMode { mode } => {
-                        harness.mode = match mode {
-                            synthcode_channels::Mode::ReadOnly => PermissionMode::ReadOnly,
-                            synthcode_channels::Mode::Ask => PermissionMode::Ask,
-                            synthcode_channels::Mode::AutoEdit => PermissionMode::AutoEdit,
-                            synthcode_channels::Mode::Trusted => PermissionMode::Trusted,
-                        };
-                    }
-                    synthcode_channels::HarnessCommand::SetProvider { provider_id, model } => {
-                        if let Err(e) = harness.set_provider(&provider_id, model.as_deref()) {
-                            let _ = core.event_tx.send(HarnessEvent::Error {
-                                code: "provider_err".to_string(),
-                                message: e.to_string(),
-                                recoverable: true,
-                            });
-                        }
-                    }
                     synthcode_channels::HarnessCommand::StopSubagent { subagent_id } => {
                         if let Ok(rec) = harness.subagents.stop(&harness.workspace_root, &subagent_id) {
                             let _ = core.event_tx.send(HarnessEvent::SubagentEvent {
@@ -938,68 +868,13 @@ fn spawn_harness_worker(
                             });
                         }
                     }
-                    synthcode_channels::HarnessCommand::NewSession => {
-                        harness.session_id = session::new_session_id();
-                    }
-                    synthcode_channels::HarnessCommand::SelectVoice { voice_id } => {
-                        let _ = core.event_tx.send(unsupported_command_event(
-                            "select_voice",
-                            &format!(
-                                "voice engine not loaded in this worker; selection '{voice_id}' was not applied (no hot-swap backend)"
-                            ),
-                        ));
-                    }
-                    synthcode_channels::HarnessCommand::SetVoice { .. } => {
-                        let _ = core.event_tx.send(unsupported_command_event(
-                            "set_voice",
-                            "voice engine not loaded in this worker; set_voice not applied",
-                        ));
-                    }
-                    synthcode_channels::HarnessCommand::DownloadVoice { voice_id } => {
-                        let _ = core.event_tx.send(unsupported_command_event(
-                            "download_voice",
-                            &format!(
-                                "voice download is not wired in this worker; run `synthcode voice download --voice {voice_id}`"
-                            ),
-                        ));
-                    }
-                    synthcode_channels::HarnessCommand::SpeakText { .. } => {
-                        let _ = core.event_tx.send(unsupported_command_event(
-                            "speak_text",
-                            "TTS engine not loaded in this worker; speak_text unavailable",
-                        ));
-                    }
-                    synthcode_channels::HarnessCommand::StopSpeech => {
-                        let _ = core.event_tx.send(unsupported_command_event(
-                            "stop_speech",
-                            "no active TTS playback in this worker; stop_speech unavailable",
-                        ));
-                    }
-                    synthcode_channels::HarnessCommand::StartListening => {
-                        let _ = core.event_tx.send(unsupported_command_event(
-                            "start_listening",
-                            "STT/audio capture not wired in this worker; start_listening unavailable",
-                        ));
-                    }
-                    synthcode_channels::HarnessCommand::StopListening => {
-                        let _ = core.event_tx.send(unsupported_command_event(
-                            "stop_listening",
-                            "STT/audio capture not wired in this worker; stop_listening unavailable",
-                        ));
-                    }
-                    synthcode_channels::HarnessCommand::LoadSession { session_id } => {
-                        let _ = core.event_tx.send(unsupported_command_event(
-                            "load_session",
-                            &format!(
-                                "session resume is not wired into the running worker (requested '{session_id}'); use `synthcode resume {session_id}`"
-                            ),
-                        ));
-                    }
-                    _ => {
-                        let _ = core.event_tx.send(unsupported_command_event(
-                            "command",
-                            "unhandled command in this worker",
-                        ));
+                    other => {
+                        if !voice_rt.handle(&other, &mut harness) {
+                            let _ = core.event_tx.send(unsupported_command_event(
+                                "command",
+                                "unhandled command in this worker",
+                            ));
+                        }
                     }
                 }
             }
@@ -1008,6 +883,7 @@ fn spawn_harness_worker(
 }
 
 /// Maps a per-prompt `SubmitPrompt` mode override onto the harness permission mode.
+#[cfg(any(test, feature = "tui", feature = "gui"))]
 fn mode_override_to_permission(m: synthcode_channels::Mode) -> PermissionMode {
     match m {
         synthcode_channels::Mode::ReadOnly => PermissionMode::ReadOnly,
@@ -1026,6 +902,7 @@ fn mode_override_to_permission(m: synthcode_channels::Mode) -> PermissionMode {
 /// call `restore_mode` with the returned `prev_mode` + `active` after the
 /// turn — on every exit path — so the override (e.g. a one-off `Trusted`)
 /// cannot leak into subsequent turns.
+#[cfg(any(test, feature = "tui", feature = "gui"))]
 fn apply_mode_override(
     harness: &mut Harness,
     mode: Option<synthcode_channels::Mode>,
@@ -1040,6 +917,7 @@ fn apply_mode_override(
 
 /// Restores the pre-override mode captured by `apply_mode_override`. No-op
 /// when no override was active.
+#[cfg(any(test, feature = "tui", feature = "gui"))]
 fn restore_mode(harness: &mut Harness, prev: PermissionMode, active: bool) {
     if active {
         harness.mode = prev;

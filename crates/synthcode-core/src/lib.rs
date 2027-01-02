@@ -404,6 +404,35 @@ impl Harness {
         (self.provider.id(), self.provider.model())
     }
 
+    /// Starts a fresh in-memory conversation with a new session id.
+    pub fn reset_session(&mut self) {
+        self.session_id = session::new_session_id();
+        self.messages = vec![ChatMessage::system(DEFAULT_SYSTEM_PROMPT)];
+        self.turn_counter = 0;
+    }
+
+    /// Loads a saved session journal and rebuilds model context from it.
+    pub fn load_session(
+        &mut self,
+        session_id: &str,
+    ) -> Result<Vec<session::SessionEntry>, std::io::Error> {
+        let entries = session::load_session(session_id)?;
+        self.session_id = session_id.to_string();
+        let mut messages = vec![ChatMessage::system(DEFAULT_SYSTEM_PROMPT)];
+        for entry in &entries {
+            match entry.kind.as_str() {
+                "user" => messages.push(ChatMessage::user(entry.text.clone())),
+                "assistant" if !entry.text.is_empty() => {
+                    messages.push(ChatMessage::assistant(entry.text.clone(), Vec::new()));
+                }
+                _ => {}
+            }
+        }
+        self.messages = messages;
+        self.turn_counter = 0;
+        Ok(entries)
+    }
+
     /// Runs a single user prompt through the tool-calling loop, emitting `HarnessEvent`s.
     pub fn run_turn(
         &mut self,
@@ -1187,7 +1216,7 @@ mod tests {
         assert_eq!(parsed.completion_tokens, 5);
     }
 
-    use crate::provider::{ChatMessage, ChatRequest, LlmProvider, ProviderError, ProviderEvent, ProviderResponse, Role, ToolCall};
+    use crate::provider::{ChatRequest, LlmProvider, ProviderError, ProviderEvent, ProviderResponse, Role, ToolCall};
     use crate::subagents::{SubagentManager, SubagentStatus};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1237,13 +1266,6 @@ mod tests {
         h.workspace_root = workspace.clone();
         h.tool_ctx.workspace_root = workspace;
         h
-    }
-
-    fn drain_events(events: &Arc<std::sync::Mutex<Vec<HarnessEvent>>>) -> Vec<HarnessEvent> {
-        let mut g = events.lock().unwrap();
-        let out = g.clone();
-        g.clear();
-        out
     }
 
     #[test]
@@ -1407,6 +1429,122 @@ data: {\"type\":\"message_stop\"}\n";
         assert!(!session::is_valid_session_id("../../etc/passwd"));
         assert!(!session::is_valid_session_id("foo/bar"));
         assert!(session::load_session("../escape").is_err());
+    }
+
+    #[test]
+    fn reset_session_clears_conversation_and_assigns_new_id() {
+        let (provider, _saw) = MockProvider::new(vec![Ok(ProviderResponse {
+            text: "hello".into(),
+            tool_calls: vec![],
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        })]);
+        let mut h = test_harness(Box::new(provider));
+        let cancel = AtomicBool::new(false);
+        h.run_turn("hi", &cancel, 2, &mut |_| {}, &mut |_, _, _| false);
+        assert_eq!(h.turn_counter, 1);
+        assert!(h.messages.len() > 1);
+        let old_sid = h.session_id.clone();
+
+        h.reset_session();
+
+        assert_ne!(h.session_id, old_sid);
+        assert_eq!(h.turn_counter, 0);
+        assert_eq!(h.messages.len(), 1);
+        assert!(matches!(h.messages[0].role, Role::System));
+        assert_eq!(h.messages[0].content, DEFAULT_SYSTEM_PROMPT);
+    }
+
+    #[test]
+    fn load_missing_or_invalid_session_leaves_state_unchanged() {
+        let (provider, _saw) = MockProvider::new(vec![Ok(ProviderResponse {
+            text: "hello".into(),
+            tool_calls: vec![],
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        })]);
+        let mut h = test_harness(Box::new(provider));
+        let cancel = AtomicBool::new(false);
+        h.run_turn("hi", &cancel, 2, &mut |_| {}, &mut |_, _, _| false);
+
+        let original_sid = h.session_id.clone();
+        let original_turns = h.turn_counter;
+        let original_msgs: Vec<(String, String)> = h
+            .messages
+            .iter()
+            .map(|m| (format!("{:?}", m.role), m.content.clone()))
+            .collect();
+
+        let err = h.load_session("../escape").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(h.session_id, original_sid);
+        assert_eq!(h.turn_counter, original_turns);
+        assert_eq!(
+            h.messages
+                .iter()
+                .map(|m| (format!("{:?}", m.role), m.content.clone()))
+                .collect::<Vec<_>>(),
+            original_msgs
+        );
+
+        let missing_sid = format!(
+            "testmissing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let err = h.load_session(&missing_sid).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(h.session_id, original_sid);
+        assert_eq!(h.turn_counter, original_turns);
+        assert_eq!(
+            h.messages
+                .iter()
+                .map(|m| (format!("{:?}", m.role), m.content.clone()))
+                .collect::<Vec<_>>(),
+            original_msgs
+        );
+    }
+
+    #[test]
+    fn load_session_seeds_context_and_skips_tool_entries() {
+        let sid = format!(
+            "testload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        session::append_entry(&sid, "user", "hello").unwrap();
+        session::append_entry(&sid, "assistant", "hi there").unwrap();
+        session::append_entry(&sid, "tool_call", "run_command({})").unwrap();
+        session::append_entry(&sid, "tool_result", "ok").unwrap();
+        session::append_entry(&sid, "assistant", "").unwrap();
+        session::append_entry(&sid, "user", "again").unwrap();
+
+        let (provider, _saw) = MockProvider::new(vec![]);
+        let mut h = test_harness(Box::new(provider));
+        let entries = h.load_session(&sid).unwrap();
+
+        assert_eq!(h.session_id, sid);
+        assert_eq!(h.turn_counter, 0);
+        assert_eq!(entries.len(), 6);
+        assert_eq!(h.messages.len(), 4);
+        assert!(matches!(h.messages[0].role, Role::System));
+        assert_eq!(h.messages[0].content, DEFAULT_SYSTEM_PROMPT);
+        assert!(matches!(h.messages[1].role, Role::User));
+        assert_eq!(h.messages[1].content, "hello");
+        assert!(matches!(h.messages[2].role, Role::Assistant));
+        assert_eq!(h.messages[2].content, "hi there");
+        assert!(h.messages[2].tool_calls.is_empty());
+        assert!(matches!(h.messages[3].role, Role::User));
+        assert_eq!(h.messages[3].content, "again");
+
+        let path = session::sessions_dir().join(format!("{sid}.jsonl"));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

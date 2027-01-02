@@ -747,8 +747,14 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
           agentMap.set(msg.subagent_id, msg); updateAgents();
         } else if (msg.type === 'voice_state') {
           if (msg.voice_id) { $('voice-pill').textContent = msg.voice_id; selectedVoiceId = msg.voice_id; }
-          $('voice-status').textContent = `Voice ${msg.status}`;
-          if (msg.status === 'speaking' || msg.status === 'synthesizing' || msg.status === 'downloading') {
+          const progress = (typeof msg.progress === 'number' && isFinite(msg.progress)) ? msg.progress : null;
+          if (progress !== null && msg.status === 'downloading') {
+            const pct = Math.max(0, Math.min(100, Math.round(progress * 100)));
+            $('voice-status').textContent = `Voice ${msg.status} · ${pct}%`;
+          } else {
+            $('voice-status').textContent = `Voice ${msg.status}`;
+          }
+          if (msg.status === 'speaking' || msg.status === 'synthesizing') {
             voiceEnabled = true;
           }
           syncVoiceUi();
@@ -756,10 +762,55 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
           // partial_text is provisional only; final_text is authoritative.
           if (msg.partial_text && !msg.final_text) {
             $('voice-status').textContent = `Microphone ${msg.status} · partial: ${msg.partial_text}`;
+            $('status').textContent = `Mic ${msg.status}: ${msg.partial_text}`;
           } else {
             $('voice-status').textContent = `Microphone ${msg.status}`;
           }
-          if (msg.final_text) $('prompt').value += ($('prompt').value ? ' ' : '') + msg.final_text;
+          if (msg.final_text) {
+            const current = $('prompt').value;
+            if (!(current.endsWith(msg.final_text) || current.includes(msg.final_text))) {
+              $('prompt').value += (current ? ' ' : '') + msg.final_text;
+            } else if (!current) {
+              $('prompt').value = msg.final_text;
+            }
+          }
+        } else if (msg.type === 'session_loaded') {
+          timeline.replaceChildren();
+          diffMap.clear(); agentMap.clear();
+          welcome = null; lastAssistant = null; pendingCallId = null;
+          approvalBox.classList.remove('show');
+          updateDiffs(); updateAgents();
+          const entries = Array.isArray(msg.entries) ? msg.entries : [];
+          for (const e of entries) {
+            const text = (e && typeof e.text === 'string') ? e.text.trim() : '';
+            if (!text) continue;
+            const kind = e.kind || 'system';
+            if (kind === 'user') addMessage('user', text, 'You');
+            else if (kind === 'assistant') addMessage('assistant', text, 'Synthcode');
+            else if (kind === 'tool_call') addMessage('tool', text, 'Tool call');
+            else if (kind === 'tool_result') addMessage('event', text, 'Tool result');
+            else addMessage('event', `[${kind}] ${text}`, 'Session');
+          }
+          if (msg.session_id) {
+            $('session-id').value = msg.session_id;
+            $('session-sub').textContent = `Loaded session ${msg.session_id}`;
+            $('status').textContent = `Loaded session ${msg.session_id}`;
+          }
+          setActivity('idle', 'SESSION READY', 'session loaded', msg.session_id ? `Loaded ${msg.session_id}` : 'Session loaded');
+        } else if (msg.type === 'mode_changed') {
+          if (msg.mode) {
+            $('mode').value = msg.mode;
+            const modeOpt = $('mode').selectedOptions[0];
+            $('mode-pill').textContent = modeOpt ? modeOpt.text.toUpperCase() : String(msg.mode).toUpperCase();
+            $('status').textContent = `Mode: ${$('mode-pill').textContent}`;
+          }
+        } else if (msg.type === 'provider_changed') {
+          if (msg.provider_id) $('provider').value = msg.provider_id;
+          if (msg.model) {
+            $('model-pill').textContent = msg.model;
+            $('session-sub').textContent = `${msg.provider_id || $('provider').value || 'provider'} · ${msg.model}`;
+          }
+          $('status').textContent = `Provider: ${msg.provider_id || ''}${msg.model ? '/' + msg.model : ''}`;
         } else if (msg.type === 'turn_finished') {
           $('status').textContent = `${msg.stats.tool_calls} tool calls · ${msg.stats.duration_ms} ms`;
           $('session-sub').textContent = msg.summary || 'Session ready';
@@ -768,10 +819,24 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
           setActivity('idle', 'SESSION READY', 'turn complete', msg.summary || 'Review the response and any workspace changes.');
           lastAssistant = null;
         } else if (msg.type === 'error') {
-          addMessage('error', msg.message, 'Harness error'); $('status').textContent = 'An error occurred';
-          clearInterval(activityClock); activityClock = null;
-          setActivity('error', 'RUN ERROR', 'harness event', msg.message);
-          syncHealth().catch(() => {});
+          const code = String(msg.code || '');
+          const recoverable = !!msg.recoverable;
+          const isVoice = code.startsWith('voice_') || code.startsWith('tts_');
+          const isStt = code.startsWith('stt_');
+          const voiceSttRecoverable = recoverable && (isVoice || isStt);
+          addMessage('error', msg.message, 'Harness error');
+          if (voiceSttRecoverable) {
+            const label = isStt ? 'STT ERROR' : 'VOICE ERROR';
+            $('status').textContent = `${label}: ${msg.message}`;
+            setActivity('error', label, code || 'voice/stt', msg.message);
+            if (isVoice) $('voice-status').textContent = `Voice error · ${msg.message}`;
+            if (isStt) $('voice-status').textContent = `Microphone error · ${msg.message}`;
+          } else {
+            $('status').textContent = 'An error occurred';
+            clearInterval(activityClock); activityClock = null;
+            setActivity('error', 'RUN ERROR', 'harness event', msg.message);
+            syncHealth().catch(() => {});
+          }
         }
       } catch (error) { showError(error); }
     };
@@ -1663,6 +1728,40 @@ mod tests {
         assert_eq!(h.provider, "openai");
         assert_eq!(h.model, "gpt-test-model");
         assert_eq!(h.mode, "ask");
+    }
+
+    #[test]
+    fn sse_serializes_session_mode_provider_events() {
+        let hub = EventHub::new();
+        hub.push_event(HarnessEvent::SessionLoaded {
+            session_id: "session-42".into(),
+            entries: vec![synthcode_channels::SessionEntryPayload {
+                timestamp_secs: 1,
+                kind: "user".into(),
+                text: "hello".into(),
+            }],
+        });
+        hub.push_event(HarnessEvent::ModeChanged { mode: synthcode_channels::Mode::AutoEdit });
+        hub.push_event(HarnessEvent::ProviderChanged { provider_id: "openai".into(), model: "gpt-5".into() });
+
+        let mut cursor = 0u64;
+        let sse = hub.read_sse_from(&mut cursor);
+        assert!(sse.contains("\"type\":\"session_loaded\""));
+        assert!(sse.contains("\"session_id\":\"session-42\""));
+        assert!(sse.contains("\"entries\""));
+        assert!(sse.contains("\"kind\":\"user\""));
+        assert!(sse.contains("\"type\":\"mode_changed\""));
+        assert!(sse.contains("\"mode\":\"auto-edit\""));
+        assert!(sse.contains("\"type\":\"provider_changed\""));
+        assert!(sse.contains("\"provider_id\":\"openai\""));
+        assert!(sse.contains("\"model\":\"gpt-5\""));
+
+        // UI handlers present
+        assert!(INDEX_HTML.contains("msg.type === 'session_loaded'"));
+        assert!(INDEX_HTML.contains("msg.type === 'mode_changed'"));
+        assert!(INDEX_HTML.contains("msg.type === 'provider_changed'"));
+        assert!(INDEX_HTML.contains("VOICE ERROR"));
+        assert!(INDEX_HTML.contains("STT ERROR"));
     }
 
     #[test]

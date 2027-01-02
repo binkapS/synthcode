@@ -107,6 +107,13 @@ pub struct TurnStats {
     pub duration_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEntryPayload {
+    pub timestamp_secs: u64,
+    pub kind: String,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum HarnessEvent {
@@ -165,6 +172,17 @@ pub enum HarnessEvent {
         summary: String,
         stats: TurnStats,
     },
+    SessionLoaded {
+        session_id: String,
+        entries: Vec<SessionEntryPayload>,
+    },
+    ModeChanged {
+        mode: Mode,
+    },
+    ProviderChanged {
+        provider_id: String,
+        model: String,
+    },
     Error {
         code: String,
         message: String,
@@ -217,6 +235,64 @@ mod tests {
         let raw_evt = serde_json::to_string(&evt).unwrap();
         let parsed_evt: HarnessEvent = serde_json::from_str(&raw_evt).unwrap();
         assert!(matches!(parsed_evt, HarnessEvent::SubagentEvent { .. }));
+    }
+
+    #[test]
+    fn session_loaded_event_json_roundtrip() {
+        let evt = HarnessEvent::SessionLoaded {
+            session_id: "session-123".into(),
+            entries: vec![SessionEntryPayload {
+                timestamp_secs: 1_700_000_000,
+                kind: "user".into(),
+                text: "hello".into(),
+            }],
+        };
+        let raw = serde_json::to_string(&evt).unwrap();
+        let parsed: HarnessEvent = serde_json::from_str(&raw).unwrap();
+        match parsed {
+            HarnessEvent::SessionLoaded { session_id, entries } => {
+                assert_eq!(session_id, "session-123");
+                assert_eq!(
+                    entries,
+                    vec![SessionEntryPayload {
+                        timestamp_secs: 1_700_000_000,
+                        kind: "user".into(),
+                        text: "hello".into(),
+                    }]
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mode_changed_event_json_roundtrip() {
+        let evt = HarnessEvent::ModeChanged {
+            mode: Mode::AutoEdit,
+        };
+        let raw = serde_json::to_string(&evt).unwrap();
+        let parsed: HarnessEvent = serde_json::from_str(&raw).unwrap();
+        match parsed {
+            HarnessEvent::ModeChanged { mode } => assert_eq!(mode, Mode::AutoEdit),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn provider_changed_event_json_roundtrip() {
+        let evt = HarnessEvent::ProviderChanged {
+            provider_id: "openai".into(),
+            model: "gpt-5".into(),
+        };
+        let raw = serde_json::to_string(&evt).unwrap();
+        let parsed: HarnessEvent = serde_json::from_str(&raw).unwrap();
+        match parsed {
+            HarnessEvent::ProviderChanged { provider_id, model } => {
+                assert_eq!(provider_id, "openai");
+                assert_eq!(model, "gpt-5");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 
     #[test]

@@ -453,22 +453,31 @@ impl GuiWorkbenchState {
     pub fn push_error(&mut self, code: impl Into<String>, message: impl Into<String>, recoverable: bool) {
         let code = code.into();
         let message = message.into();
-        for item in &mut self.timeline {
-            if item.kind == TimelineKind::ToolRunning {
-                item.kind = TimelineKind::ToolError;
-                if item.text.is_empty() { item.text = "Interrupted before completion".to_string(); }
-                else { item.text.push_str(" (interrupted before completion)"); }
+        let voice_stt = is_recoverable_voice_stt_error(&code, recoverable);
+        if !voice_stt {
+            for item in &mut self.timeline {
+                if item.kind == TimelineKind::ToolRunning {
+                    item.kind = TimelineKind::ToolError;
+                    if item.text.is_empty() { item.text = "Interrupted before completion".to_string(); }
+                    else { item.text.push_str(" (interrupted before completion)"); }
+                }
             }
         }
         let mut item = GuiTimelineItem::new(TimelineKind::Error, format!("{message}"));
         item.code = Some(code.clone());
         item.recoverable = recoverable;
         self.timeline.push(item);
-        self.status_line = format!("ERROR: {code}");
-        self.turn_active = false;
-        self.turn_id = None;
-        self.turn_started_at = None;
-        self.pending_approval = None;
+        if voice_stt {
+            let prefix = if is_stt_error_code(&code) { "STT" } else { "VOICE" };
+            self.status_line = format!("{prefix} · ERROR: {message}");
+            // keep turn/approval/running tools intact for recoverable voice/STT errors
+        } else {
+            self.status_line = format!("ERROR: {code}");
+            self.turn_active = false;
+            self.turn_id = None;
+            self.turn_started_at = None;
+            self.pending_approval = None;
+        }
     }
 
     pub fn apply_event(&mut self, event: &HarnessEvent) {
@@ -594,6 +603,20 @@ impl GuiWorkbenchState {
                     self.waveform_rms = synthcode_voice::audio::rms_amplitude(&floats);
                 }
             }
+            HarnessEvent::SessionLoaded { session_id, entries } => {
+                self.load_session_entries(session_id, entries);
+            }
+            HarnessEvent::ModeChanged { mode } => {
+                self.mode = Self::from_channel_mode(*mode);
+                self.status_line = format!("MODE · {:?}", self.mode).to_uppercase();
+                self.push_system(format!("Mode changed to {:?}", self.mode));
+            }
+            HarnessEvent::ProviderChanged { provider_id, model } => {
+                self.provider = provider_id.clone();
+                self.model = model.clone();
+                self.status_line = format!("PROVIDER · {provider_id}/{model}");
+                self.push_system(format!("Provider changed to {provider_id}/{model}"));
+            }
             HarnessEvent::Error { code, message, recoverable } => {
                 self.push_error(code.clone(), message.clone(), *recoverable);
             }
@@ -619,6 +642,55 @@ impl GuiWorkbenchState {
         self.mode = new_mode;
         proto
     }
+
+    pub fn from_channel_mode(mode: synthcode_channels::Mode) -> PermissionMode {
+        match mode {
+            synthcode_channels::Mode::ReadOnly => PermissionMode::ReadOnly,
+            synthcode_channels::Mode::Ask => PermissionMode::Ask,
+            synthcode_channels::Mode::AutoEdit => PermissionMode::AutoEdit,
+            synthcode_channels::Mode::Trusted => PermissionMode::Trusted,
+        }
+    }
+
+    pub fn load_session_entries(&mut self, session_id: &str, entries: &[synthcode_channels::SessionEntryPayload]) {
+        self.timeline.clear();
+        self.diffs.clear();
+        self.selected_diff = None;
+        self.subagents.clear();
+        self.pending_approval = None;
+        self.turn_active = false;
+        self.turn_id = None;
+        self.turn_started_at = None;
+        self.waveform_rms = 0.0;
+        self.voice_progress = None;
+        self.stt_partial = None;
+        for e in entries {
+            let text = e.text.trim();
+            if text.is_empty() { continue; }
+            match e.kind.as_str() {
+                "user" => self.timeline.push(GuiTimelineItem::new(TimelineKind::User, text.to_string())),
+                "assistant" => self.timeline.push(GuiTimelineItem::new(TimelineKind::Assistant, text.to_string())),
+                "tool_call" => {
+                    let mut item = GuiTimelineItem::new(TimelineKind::System, format!("tool call: {text}"));
+                    item.code = Some("tool_call".into());
+                    self.timeline.push(item);
+                }
+                "tool_result" => {
+                    let mut item = GuiTimelineItem::new(TimelineKind::System, format!("tool result: {text}"));
+                    item.code = Some("tool_result".into());
+                    self.timeline.push(item);
+                }
+                other => {
+                    let mut item = GuiTimelineItem::new(TimelineKind::System, format!("{other}: {text}"));
+                    item.code = Some(other.to_string());
+                    self.timeline.push(item);
+                }
+            }
+        }
+        self.session_notice = Some(format!("Loaded session {session_id}"));
+        self.status_line = format!("SESSION LOADED · {session_id}");
+        self.push_system(format!("Loaded session {session_id} ({} entries)", entries.len()));
+    }
 }
 
 pub fn voice_status_label(s: VoiceStatus) -> &'static str {
@@ -631,23 +703,40 @@ pub fn stt_status_label(s: SttStatus) -> &'static str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuiStatusTone { Neutral, Info, Success, Warning, Error }
 
+fn is_voice_error_code(code: &str) -> bool {
+    let c = code.to_lowercase();
+    c.starts_with("voice_") || c.starts_with("tts_")
+}
+fn is_stt_error_code(code: &str) -> bool {
+    code.to_lowercase().starts_with("stt_")
+}
+fn is_recoverable_voice_stt_error(code: &str, recoverable: bool) -> bool {
+    recoverable && (is_voice_error_code(code) || is_stt_error_code(code))
+}
+
 pub fn canonical_status(state: &GuiWorkbenchState) -> (String, GuiStatusTone) {
     if state.pending_approval.is_some() {
         return ("WAITING FOR APPROVAL".into(), GuiStatusTone::Warning);
     }
     let lower = state.status_line.to_lowercase();
-    let is_error = lower.starts_with("error") || lower.contains(" failed") || lower.starts_with("failed") || lower.contains("tool error") || lower.contains("voice · error") || lower.contains("stt · error") || lower.contains("voice error") || lower.contains("stt error");
     let is_denied = lower.contains("denied") || lower.contains("approval_denied");
     let is_stopped = lower.contains("stopped") || lower.contains("cancelled");
     let is_cancel = lower.contains("cancel requested") || lower.contains("cancel_requested");
     if is_denied { return ("DENIED".into(), GuiStatusTone::Error); }
-    if is_error {
-        if lower.contains("stt") { return ("STT ERROR".into(), GuiStatusTone::Error); }
-        if lower.contains("voice") { return ("VOICE ERROR".into(), GuiStatusTone::Error); }
-        return ("FAILED".into(), GuiStatusTone::Error);
-    }
     if is_stopped { return ("STOPPED".into(), GuiStatusTone::Error); }
     if is_cancel { return ("CANCEL REQUESTED".into(), GuiStatusTone::Warning); }
+    if lower.starts_with("stt · error") || lower.contains("stt error") {
+        return ("STT ERROR".into(), GuiStatusTone::Error);
+    }
+    if lower.starts_with("voice · error") || lower.contains("voice error") || lower.contains("tts error") {
+        return ("VOICE ERROR".into(), GuiStatusTone::Error);
+    }
+    let is_error = lower.starts_with("error") || lower.contains(" failed") || lower.starts_with("failed") || lower.contains("tool error");
+    if is_error {
+        if lower.contains("stt") { return ("STT ERROR".into(), GuiStatusTone::Error); }
+        if lower.contains("voice") || lower.contains("tts") { return ("VOICE ERROR".into(), GuiStatusTone::Error); }
+        return ("FAILED".into(), GuiStatusTone::Error);
+    }
     if lower.contains("new session requested") { return ("NEW SESSION REQUESTED".into(), GuiStatusTone::Neutral); }
     if lower.contains("allowed") { return (state.status_line.trim().to_uppercase(), GuiStatusTone::Success); }
     if state.turn_active { return ("RUNNING".into(), GuiStatusTone::Info); }
@@ -1022,5 +1111,95 @@ mod tests {
         let sticking = FollowState { follow_latest: true, stick_to_bottom: true };
         let still = follow_after_scroll(sticking, -10.0, 100.0, 2.0);
         assert!(still.follow_latest && still.stick_to_bottom);
+    }
+
+    #[test]
+    fn session_loaded_replays_entries_and_resets_state() {
+        let mut gui = GuiWorkbenchState::new(".", "p", "m");
+        gui.apply_event(&HarnessEvent::TurnStarted { turn_id: 9 });
+        gui.apply_event(&HarnessEvent::ToolRequested { call_id: "c1".into(), tool: "sh".into(), summary: "ls".into(), diff_preview: None });
+        gui.diffs.insert("a.rs".into(), "+a".into());
+        gui.pending_approval = Some(GuiPendingApproval { call_id: "x".into(), reason: "r".into(), preview: "p".into() });
+        gui.apply_event(&HarnessEvent::SessionLoaded {
+            session_id: "session-123".into(),
+            entries: vec![
+                synthcode_channels::SessionEntryPayload { timestamp_secs: 1, kind: "user".into(), text: "hello".into() },
+                synthcode_channels::SessionEntryPayload { timestamp_secs: 2, kind: "assistant".into(), text: "hi there".into() },
+                synthcode_channels::SessionEntryPayload { timestamp_secs: 3, kind: "tool_call".into(), text: "read src/lib.rs".into() },
+                synthcode_channels::SessionEntryPayload { timestamp_secs: 4, kind: "tool_result".into(), text: "ok".into() },
+                synthcode_channels::SessionEntryPayload { timestamp_secs: 5, kind: "assistant".into(), text: "   ".into() },
+            ],
+        });
+        assert!(!gui.turn_active);
+        assert!(gui.pending_approval.is_none());
+        assert!(gui.diffs.is_empty());
+        assert_eq!(gui.selected_diff, None);
+        assert_eq!(gui.status_line, "SESSION LOADED · session-123");
+        assert!(gui.session_notice.as_deref().unwrap().contains("session-123"));
+        // replayed entries: user, assistant, tool_call(system), tool_result(system), plus trailing "Loaded session..." system note
+        assert!(gui.timeline.iter().any(|i| i.kind == TimelineKind::User && i.text == "hello"));
+        assert!(gui.timeline.iter().any(|i| i.kind == TimelineKind::Assistant && i.text == "hi there"));
+        assert!(gui.timeline.iter().any(|i| i.kind == TimelineKind::System && i.text.contains("tool call: read src/lib.rs")));
+        assert!(gui.timeline.iter().any(|i| i.kind == TimelineKind::System && i.text.contains("tool result: ok")));
+        // empty assistant skipped
+        assert!(!gui.timeline.iter().any(|i| i.kind == TimelineKind::Assistant && i.text.trim().is_empty()));
+    }
+
+    #[test]
+    fn mode_and_provider_changed_update_state() {
+        let mut gui = GuiWorkbenchState::new(".", "oldp", "oldm");
+        gui.apply_event(&HarnessEvent::ModeChanged { mode: synthcode_channels::Mode::AutoEdit });
+        assert_eq!(gui.mode, PermissionMode::AutoEdit);
+        gui.apply_event(&HarnessEvent::ProviderChanged { provider_id: "openai".into(), model: "gpt-5".into() });
+        assert_eq!(gui.provider, "openai");
+        assert_eq!(gui.model, "gpt-5");
+        assert!(gui.status_line.contains("openai/gpt-5"));
+    }
+
+    #[test]
+    fn recoverable_voice_stt_errors_are_contextual_and_non_disruptive() {
+        let mut gui = GuiWorkbenchState::new(".", "p", "m");
+        gui.apply_event(&HarnessEvent::TurnStarted { turn_id: 1 });
+        gui.apply_event(&HarnessEvent::ToolRequested { call_id: "c1".into(), tool: "sh".into(), summary: "ls".into(), diff_preview: None });
+        gui.pending_approval = Some(GuiPendingApproval { call_id: "ap".into(), reason: "r".into(), preview: "p".into() });
+
+        gui.apply_event(&HarnessEvent::Error { code: "voice_not_found".into(), message: "no such voice".into(), recoverable: true });
+        assert!(gui.turn_active, "voice error should not end turn");
+        assert!(gui.pending_approval.is_some(), "voice error should not clear approval");
+        assert_eq!(gui.timeline.iter().filter(|i| i.kind == TimelineKind::ToolRunning).count(), 1, "tool should remain running");
+        assert_eq!(gui.status_line, "VOICE · ERROR: no such voice");
+        // pending approval still takes precedence in canonical status, but status line is contextual.
+        assert_eq!(canonical_status(&gui).0, "WAITING FOR APPROVAL");
+        let err = gui.timeline.last().unwrap();
+        assert_eq!(err.kind, TimelineKind::Error);
+        assert_eq!(err.code.as_deref(), Some("voice_not_found"));
+        assert!(err.recoverable);
+
+        gui.apply_event(&HarnessEvent::Error { code: "stt_backend_missing".into(), message: "mic unavailable".into(), recoverable: true });
+        assert!(gui.turn_active);
+        assert!(gui.pending_approval.is_some());
+        assert_eq!(gui.status_line, "STT · ERROR: mic unavailable");
+        assert_eq!(canonical_status(&gui).0, "WAITING FOR APPROVAL");
+
+        // without pending approval, canonical status maps to voice/stt error tone
+        gui.pending_approval = None;
+        gui.status_line = "VOICE · ERROR: no such voice".into();
+        assert_eq!(canonical_status(&gui), ("VOICE ERROR".into(), GuiStatusTone::Error));
+        gui.status_line = "STT · ERROR: mic unavailable".into();
+        assert_eq!(canonical_status(&gui), ("STT ERROR".into(), GuiStatusTone::Error));
+    }
+
+    #[test]
+    fn voice_state_carries_canonical_voice_and_progress() {
+        let mut gui = GuiWorkbenchState::new(".", "p", "m");
+        gui.active_voice = "Old".into();
+        gui.apply_event(&HarnessEvent::VoiceState { status: VoiceStatus::Downloading, voice_id: Some("Kokoro-en".into()), progress: Some(0.42) });
+        assert_eq!(gui.active_voice, "Kokoro-en");
+        assert_eq!(gui.voice_status, VoiceStatus::Downloading);
+        assert_eq!(gui.voice_progress, Some(0.42));
+        // on successful ready/idle, worker may send canonical voice id
+        gui.apply_event(&HarnessEvent::VoiceState { status: VoiceStatus::Idle, voice_id: Some("Kokoro-en".into()), progress: None });
+        assert_eq!(gui.active_voice, "Kokoro-en");
+        assert_eq!(gui.voice_progress, None);
     }
 }

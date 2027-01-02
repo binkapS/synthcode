@@ -228,7 +228,7 @@ pub fn commands_for_action(
         "toggle_mute" => vec![HarnessCommand::SetVoice {
             enabled: !state.voice_muted,
             voice_id: Some(state.active_voice.clone()),
-            muted: !state.voice_muted,
+            muted: state.voice_muted,
             rate: None,
         }],
         "cancel_turn" => vec![HarnessCommand::CancelTurn, HarnessCommand::StopSpeech],
@@ -627,20 +627,55 @@ impl TuiState {
                     format!("{done} · {}", summary.trim())
                 };
             }
+            HarnessEvent::SessionLoaded { session_id, entries } => {
+                self.reset_session_view();
+                for e in entries {
+                    let text = e.text.trim();
+                    if text.is_empty() { continue; }
+                    match e.kind.as_str() {
+                        "user" => self.timeline.push(TimelineItem::new("user", text.to_string())),
+                        "assistant" => self.timeline.push(TimelineItem::new("assistant", text.to_string())),
+                        "tool_call" => self.timeline.push(TimelineItem::new("tool", format!("[tool_call] {text}"))),
+                        "tool_result" => self.timeline.push(TimelineItem::new("tool_result", format!("[tool_result] {text}"))),
+                        other => self.timeline.push(TimelineItem::new("system", format!("[{other}] {text}"))),
+                    }
+                }
+                self.status_line = format!("READY: loaded session {session_id}");
+                self.timeline.push(TimelineItem::new("system", format!("Loaded session {session_id} ({} entries)", entries.len())));
+            }
+            HarnessEvent::ModeChanged { mode } => {
+                self.mode = from_channel_mode(*mode);
+                self.status_line = format!("READY: mode {:?}", self.mode);
+                self.timeline.push(TimelineItem::new("system", format!("Mode changed to {:?}", self.mode)));
+            }
+            HarnessEvent::ProviderChanged { provider_id, model } => {
+                self.provider = provider_id.clone();
+                self.model = model.clone();
+                self.status_line = format!("READY: provider {provider_id}/{model}");
+                self.timeline.push(TimelineItem::new("system", format!("Provider changed to {provider_id}/{model}")));
+            }
             HarnessEvent::Error {
+                code,
                 message,
                 recoverable,
                 ..
             } => {
-                self.turn_active = false;
-                self.pending_approval = None;
-                self.reconcile_running_tools("interrupted before completion");
-                let word = if *recoverable {
-                    "recoverable_error"
+                let code_l = code.to_lowercase();
+                let is_voice = code_l.starts_with("voice_") || code_l.starts_with("tts_");
+                let is_stt = code_l.starts_with("stt_");
+                let voice_stt_recoverable = *recoverable && (is_voice || is_stt);
+                if !voice_stt_recoverable {
+                    self.turn_active = false;
+                    self.pending_approval = None;
+                    self.reconcile_running_tools("interrupted before completion");
+                }
+                let (label, word) = if voice_stt_recoverable {
+                    if is_stt { ("STT · ERROR", "recoverable_error") } else { ("VOICE · ERROR", "recoverable_error") }
+                } else if *recoverable {
+                    ("RECOVERABLE ERROR", "recoverable_error")
                 } else {
-                    "failed"
+                    ("FAILED", "failed")
                 };
-                let label = if *recoverable { "RECOVERABLE ERROR" } else { "FAILED" };
                 self.status_line = format!("{label}: {message}");
                 self.timeline.push(TimelineItem::new(
                     "error",
@@ -3639,5 +3674,104 @@ mod tests {
         st.diff_scroll = 1;
         st.clamp_diff_scroll(3);
         assert_eq!(st.diff_scroll, 1);
+    }
+
+    #[test]
+    fn toggle_mute_command_payload_matches_key_handler_semantics() {
+        let mut st = TuiState::new(".", "ollama", "m");
+        st.active_voice = "Zoey".into();
+        assert!(!st.voice_muted);
+        // simulate key handler: toggle local state first, then send command using resulting state
+        st.toggle_mute();
+        assert!(st.voice_muted);
+        let cmds = commands_for_action(&st, "toggle_mute");
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            HarnessCommand::SetVoice { enabled, voice_id, muted, rate } => {
+                assert_eq!(*enabled, false, "enabled must be !muted after toggle");
+                assert_eq!(*muted, true, "muted must reflect current state");
+                assert_eq!(voice_id.as_deref(), Some("Zoey"));
+                assert_eq!(*rate, None);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // toggle back
+        st.toggle_mute();
+        assert!(!st.voice_muted);
+        let cmds = commands_for_action(&st, "toggle_mute");
+        match &cmds[0] {
+            HarnessCommand::SetVoice { enabled, muted, .. } => {
+                assert_eq!(*enabled, true);
+                assert_eq!(*muted, false);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn session_loaded_mode_changed_provider_changed_update_tui_state() {
+        let mut st = TuiState::new(".", "ollama", "m");
+        st.apply_event(&HarnessEvent::TurnStarted { turn_id: 1 });
+        st.timeline.push(TimelineItem::new("user", "old"));
+        st.diffs.insert("x.rs".into(), "+x".into());
+        st.pending_approval = Some(PendingApproval { call_id: "c".into(), reason: "r".into(), preview: "p".into() });
+        st.subagents.insert("s1".into(), SubagentSummary { id:"s1".into(), role:"r".into(), status:"running".into(), summary:"s".into(), touched_files:vec![] });
+
+        st.apply_event(&HarnessEvent::SessionLoaded {
+            session_id: "session-abc".into(),
+            entries: vec![
+                synthcode_channels::SessionEntryPayload { timestamp_secs: 1, kind: "user".into(), text: "hi".into() },
+                synthcode_channels::SessionEntryPayload { timestamp_secs: 2, kind: "assistant".into(), text: "hello".into() },
+                synthcode_channels::SessionEntryPayload { timestamp_secs: 3, kind: "tool_call".into(), text: "read a.rs".into() },
+                synthcode_channels::SessionEntryPayload { timestamp_secs: 4, kind: "tool_result".into(), text: "ok".into() },
+                synthcode_channels::SessionEntryPayload { timestamp_secs: 5, kind: "assistant".into(), text: "".into() },
+            ],
+        });
+        assert!(!st.turn_active);
+        assert!(st.pending_approval.is_none());
+        assert!(st.diffs.is_empty());
+        assert!(st.subagents.is_empty());
+        assert!(st.timeline.iter().any(|i| i.kind == "user" && i.text == "hi"));
+        assert!(st.timeline.iter().any(|i| i.kind == "assistant" && i.text == "hello"));
+        assert!(st.timeline.iter().any(|i| i.kind == "tool" && i.text.contains("tool_call")));
+        assert!(st.timeline.iter().any(|i| i.kind == "tool_result" && i.text.contains("tool_result")));
+        assert!(!st.timeline.iter().any(|i| i.kind == "assistant" && i.text.trim().is_empty()));
+        assert!(st.status_line.contains("session-abc"));
+
+        st.apply_event(&HarnessEvent::ModeChanged { mode: synthcode_channels::Mode::Trusted });
+        assert_eq!(st.mode, PermissionMode::Trusted);
+        st.apply_event(&HarnessEvent::ProviderChanged { provider_id: "anthropic".into(), model: "claude".into() });
+        assert_eq!(st.provider, "anthropic");
+        assert_eq!(st.model, "claude");
+    }
+
+    #[test]
+    fn recoverable_voice_stt_errors_are_contextual_and_non_disruptive_tui() {
+        let mut st = TuiState::new(".", "ollama", "m");
+        st.apply_event(&HarnessEvent::TurnStarted { turn_id: 1 });
+        st.apply_event(&HarnessEvent::ToolRequested { call_id: "c1".into(), tool: "sh".into(), summary: "ls".into(), diff_preview: None });
+        st.pending_approval = Some(PendingApproval { call_id: "ap".into(), reason: "r".into(), preview: "p".into() });
+
+        st.apply_event(&HarnessEvent::Error { code: "tts_engine_missing".into(), message: "no tts".into(), recoverable: true });
+        assert!(st.turn_active, "turn should remain active");
+        assert!(st.pending_approval.is_some(), "approval should remain");
+        assert!(st.timeline.iter().any(|i| i.kind == "tool" && i.text.contains("[tool_running]")), "running tool should not be reconciled");
+        assert!(st.status_line.starts_with("VOICE · ERROR:"), "status: {}", st.status_line);
+        assert!(st.timeline.last().unwrap().text.contains("[recoverable_error]"));
+
+        st.apply_event(&HarnessEvent::Error { code: "stt_timeout".into(), message: "timeout".into(), recoverable: true });
+        assert!(st.turn_active);
+        assert!(st.pending_approval.is_some());
+        assert!(st.status_line.starts_with("STT · ERROR:"), "status: {}", st.status_line);
+    }
+
+    #[test]
+    fn voice_state_updates_active_voice_authoritatively_tui() {
+        let mut st = TuiState::new(".", "ollama", "m");
+        st.active_voice = "Old".into();
+        st.apply_event(&HarnessEvent::VoiceState { status: VoiceStatus::Speaking, voice_id: Some("NewVoice".into()), progress: None });
+        assert_eq!(st.active_voice, "NewVoice");
+        assert_eq!(st.voice_status, VoiceStatus::Speaking);
     }
 }
