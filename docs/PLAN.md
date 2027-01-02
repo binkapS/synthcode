@@ -418,14 +418,33 @@ Fast, scriptable, Unix-friendly entrypoint.
 
 ### 6.2 TUI Interface (`synthcode-tui`)
 
-Built with `ratatui` + `crossterm` for zero-mouse, low-overhead terminal workflows:
+Built with `ratatui` + `crossterm` for keyboard-first, low-overhead terminal workflows. The
+current "Broadsheet" rebuild is a light warm-paper editorial terminal UI (no rounded borders or
+neon HUD), with all semantic color literals centralized in its theme module:
 
-- **Layout:**
-  - Top bar: workspace path, active model, permission mode (`ask`/`auto-edit`), voice pill (`[🔊 Summary]` / `[🔇 Muted]`).
-  - Left/Main pane: streaming conversation + tool execution cards with collapsible output.
-  - Right/Toggle pane: live unified diff viewer for touched files with hunk navigation.
-  - Bottom bar: multiline prompt input + context/token meter + keybind hints.
-- **Keybindings:** `Enter` send, `Shift+Enter` newline, `Ctrl+D` toggle diff pane, `Ctrl+U` undo last edit, `Ctrl+M` mute/unmute voice, `Esc` cancel turn & barge-in speech, `y/n/a` approve/deny/allow-session.
+- **Layout:** full-bleed paper canvas; two-row masthead + context strip (canonical status, real
+  elapsed time, page, `FOLLOW`/`PAUSED`); wide (`>=100` cols) `INDEX` rail with numbered
+  `01 SESSION` / `02 PROOFS` / `03 MAKERS` / `04 VOICES`; main sheet; bottom action slab
+  (prompt editor, overlay input, page legend, or pinned approval band); one-row footer. Narrow
+  terminals drop the rail and decorative chrome while keeping status, transcript, approval, and
+  composer usable down to `40x12`.
+- **Conversation:** editorial gutter timeline (`YOU`/`SYNTH`/`TOOL`/`OK`/`ERR`/`APRV`/`NOTE`)
+  with in-place tool updates by `call_id`, bounded item previews, real streaming marker while a
+  turn is active, and follow-newest scrolling (PgUp/PgDn, Ctrl+Home/Ctrl+End, mouse wheel).
+- **Pages & inputs:** `Ctrl+P` command index, `Ctrl+D` Proofs (file list + unified diff with real
+  +/- counts and bounded/scrollable preview), `Ctrl+B` Makers (real subagent status, touched
+  files, Enter stops running/pending), `Ctrl+V` Voices (active marker, LOCAL/REMOTE, select,
+  download), `F1` Keybook; `Ctrl+L` provider/model, `Ctrl+G` load session, `Ctrl+T` speak text.
+- **Approval:** pending approval replaces the bottom slab with a pinned `SIGN-OFF REQUIRED` band
+  showing call id, reason, bounded preview, and `Y Allow once · A Allow session · N Deny` (keys
+  ignore Ctrl/Alt). Real events clear pending; Esc cancels rather than silently resolving.
+- **Prompt editing:** cursor-aware insertion/deletion, Left/Right/Home/End, multiline
+  Shift+Enter, history recall, bracketed paste, width-aware wrapped caret visibility, and STT
+  final text appended without auto-submit.
+- **Keybindings:** `Enter` send, `Shift+Enter` newline, `Ctrl+O` cycle mode, `Ctrl+U` undo last
+  edit, `Ctrl+N` new session, `Ctrl+M` mute/unmute voice, `Ctrl+Y` mic start/stop, `Esc` close
+  overlay/page or cancel turn & barge-in speech, `y/a/n` approve/deny/allow-session, `Ctrl+C`
+  exit.
 
 ### 6.3 WebUI Interface (`synthcode-webui`)
 
@@ -450,27 +469,32 @@ Self-contained browser UI served directly from the `synthcode` binary — **zero
 
 ### 6.4 Native GUI Interface (`synthcode-gui` — GPUI + `gpui-kit`)
 
-Fast, GPU-accelerated native desktop application built on **GPUI** (created by Zed Industries) and **`gpui-kit`** (`longbridge/gpui-kit`) — targeting 120 FPS with **zero Electron and zero bundled Chromium**.
+Fast, native desktop workbench built on **GPUI** and **`gpui-kit`** with zero Electron/Chromium.
+The current "Atelier" rebuild is a light warm-paper drafting desk with a dark ink navigation
+spine, hairline rules, stamp buttons, and bordered sheet modals:
 
-#### Stack: GPUI + `gpui-kit`
-
-- **Single pinned dependency:** Adding `gpui-kit` pins compatible versions of `gpui`, `gpui-base` (unstyled behavior, focus, keyboard nav, AccessKit accessibility), and `gpui-component` (75+ ready-to-use widgets and themes).
-- **Rich IDE primitives out of the box:** Dockable workbench panels, tabs, dropdowns, modals, toasts, virtualized lists, and syntax-highlighted code/diff editors.
-- **Cross-platform:** Native Metal (macOS), DirectX (Windows), Vulkan/wgpu (Linux), with optional `wasm32-unknown-unknown` target support.
-- **Core connection:** Talks to `synthcode-core` over the same in-process `tokio::sync::mpsc` `HarnessCommand`/`HarnessEvent` channel (or attaches to a running `synthcode serve` daemon over localhost).
-
-#### GUI Layout & Features
-
-- **Top Toolbar:** Workspace picker, session switcher, **Provider & Model selector** (OpenAI, Anthropic, Ollama, llama.cpp, vLLM, Custom), permission mode pill, **Voice control pill** (speaking indicator, Phonon catalog picker, mute, Moonshine mic button), Undo button.
-- **Left Sidebar (dockable/collapsible):** File tree with git/edit status dots, changed-files list, **active subagents tree**, saved sessions list.
-- **Center Workbench (dockable tabs / split):**
-  - **Conversation / Agent Timeline:** Streaming markdown, compact tool call cards, collapsible subagent cards, inline approval cards (`Allow once` / `Allow session` / `Deny`).
-  - **Diff Reviewer:** Side-by-side and unified diff views, syntax coloring, hunk-level accept/revert buttons, jump-to-file.
-- **Bottom Drawer (dockable/collapsible):** Live command/test output log (`cargo check`, `cargo test`), errors list, quick re-run button.
-- **Prompt Composer:** Multiline editor with `@file` mention autocomplete, **Moonshine Push-to-Talk mic button** (`Ctrl+Space`), send/cancel button, token/context meter, and global keyboard shortcuts (`Ctrl+K` command palette, `Ctrl+M` mute voice, `Ctrl+Z` undo edit, `Esc` stop turn & speech).
-- **Voice Catalog & Setup Modal:** First-run Phonon (~65 MB) & Moonshine download prompts with progress bars, searchable **Phonon voice catalog** (US / UK / Character / Custom) with instant test playback, live PCM amplitude indicator, and click-to-interrupt speaking.
-
----
+- **Layout:** 208px dark ink left spine with brand block, numbered sections (`01 DESK`,
+  `02 PROOFS`, `03 MAKERS`, `04 VOICE`) and active paper tab, plus mode/provider/session and
+  canonical turn-status controls; main paper area with masthead (page title/eyebrow, status
+  stamp, contextual actions) and internally scrollable content. Window title `Synthcode Atelier`,
+  initial bounds ~1320x780, minimum 1024x640.
+- **Desk:** structured editorial timeline (user, streaming assistant, tool ledger, approvals,
+  done/error/system entries) with bounded previews; scrollable transcript that follows newest
+  output and pauses on scroll-up with a `Latest ↓` return control; real focused multiline
+  composer (Enter send, Shift+Enter newline, line/word movement, Shift selection, Ctrl/Cmd
+  clipboard, Unicode/IME-safe input, internal line windowing).
+- **Proofs:** scrollable file list with real +/- stats and unified/split diff views, paired
+  add/delete coloring, bounded previews, and layout toggle.
+- **Makers & Voice:** real subagent status normalization, summaries, touched files (bounded),
+  and Stop for running/pending; Output/Input panels with voice catalog selection/download,
+  real progress only when reported, RMS meter only while speaking, mute/speak/stop controls,
+  STT model/status, provisional partial transcript, and mic start/stop.
+- **Modals:** blocking scrims with scoped keyboard routing — approval (`Y/A/N`, Esc = Deny),
+  command palette (`Ctrl/Cmd+K` filtered registry), provider/model (prefilled validation), and
+  session (new/load with validation).
+- **State & protocol:** `GuiWorkbenchState` consumes the same in-process `HarnessCommand`/`HarnessEvent`
+  channel; canonical status/tones, diff parser, approval/tool/STT/voice truthfulness, command
+  registry, and editor helpers are unit-tested without a display.
 
 ## 7. Phased Implementation Roadmap
 

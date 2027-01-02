@@ -19,9 +19,9 @@ Licensed under **Apache-2.0**.
   - **Code-Aware Speech Filter:** Collapses fenced code blocks, raw diffs, hashes, URLs, and deep paths into concise spoken summaries.
 - **Multiple Frontends, One Protocol:**
   - **CLI** (`synthcode-cli`) — headless, scriptable, JSON event output, session resume, voice catalog/download.
-  - **TUI** (`synthcode-tui`) — `TuiState` reducer + optional `ratatui`/`crossterm` renderer.
+  - **TUI** (`synthcode-tui`) — **Broadsheet** light warm-paper terminal workbench: `TuiState` reducer + optional `ratatui`/`crossterm` renderer with masthead/context strip, wide INDEX rail, editorial timeline, Proofs/Makers/Voices/Keybook pages, pinned sign-off approval band, real cursor-aware prompt editing, bounded previews, and follow/pause scrolling.
   - **WebUI** (`synthcode-webui`) — embedded single-binary `tiny_http` server (zero Node.js/npm/bundler), SSE `/api/events`, 24 kHz PCM `/api/audio/stream`, local-session CSRF/origin checks, strict per-response nonce CSP, Host-header validation, optional bearer token for remote bind.
-  - **GUI** (`synthcode-gui`) — `GuiWorkbenchState` reducer + optional **GPUI / `gpui-kit`** native desktop workbench.
+  - **GUI** (`synthcode-gui`) — **Atelier** native **GPUI / `gpui-kit`** desktop workbench: dark ink spine with numbered sections, warm paper reading column, real multiline composer, structured timeline, unified/split diff proofing, scoped modals (approval, command palette, provider/session), and real voice/STT controls.
 - **Optional MCP:** Minimal zero-SDK stdio JSON-RPC 2.0 client (`synthcode-mcp`).
 
 ## Workspace Layout

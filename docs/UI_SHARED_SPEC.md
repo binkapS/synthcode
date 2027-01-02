@@ -1,6 +1,14 @@
 # Synthcode UI Shared Specification
 
-**Status:** Draft specification (Phase 1 contract). This document defines the shared UI contract for the WebUI, TUI, and GPUI frontends. It is normative for the redesign lanes; implementation details may vary by platform, but semantics must not.
+**Status:** Semantics remain normative; the **visual palette/tokens and layout guidance are
+superseded** for the TUI and native GPUI GUI by the Broadsheet and Atelier rebuilds
+(`crates/synthcode-tui/src/lib.rs`, `crates/synthcode-gui/src/lib.rs`,
+`crates/synthcode-gui/src/gpui_app.rs`). The shared command/event contract, real-state-only
+rule, no-fake-telemetry rule, bounded previews, approval safety, and accessibility rules in
+this document still apply. WebUI remains on the earlier Phase-1 design until separately
+rebuilt.
+
+Original status: Draft specification (Phase 1 contract). This document defines the shared UI contract for the WebUI, TUI, and GPUI frontends. It is normative for the redesign lanes; implementation details may vary by platform, but semantics must not.
 
 **Sources (read-only inputs):**
 - `docs/UI_REDESIGN_PLAN.md` (Phase 0-1 baseline and shared contract)

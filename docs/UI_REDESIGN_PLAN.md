@@ -1,7 +1,13 @@
 # Synthcode UI Redesign Plan
 
-**Status:** Planning only. This document proposes a later implementation; it
-does not authorize a new UI change in this task.
+**Status:** Planning/historical. The **visual palette, layout, and surface styling** in this
+plan were superseded by the Broadsheet (TUI) and Atelier (GPUI GUI) rebuilds in
+`crates/synthcode-tui/src/lib.rs` and `crates/synthcode-gui/src/{lib.rs,gpui_app.rs,editor.rs}`.
+The protocol, truthfulness, safety, accessibility, and keyboard-discoverability rules below
+still apply to future frontend work.
+
+Original status: Planning only. This document proposes a later implementation; it does not
+authorize a new UI change in this task.
 
 **Scope:** Plan a coordinated refresh of Synthcode's WebUI, TUI, and native
 GPUI GUI, using Lia for WebUI inspiration, OpenCode for TUI interaction
