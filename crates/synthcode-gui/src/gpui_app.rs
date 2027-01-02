@@ -46,7 +46,7 @@ mod theme {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveInput { None, Prompt, Speak, Session, Provider, Palette }
+enum ActiveInput { None, Prompt, Speak, Session, Provider, ProviderKey, Palette }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Modal { None, Approval, Palette, Provider, Session }
@@ -71,6 +71,9 @@ pub struct WorkbenchView {
     provider_input: String,
     provider_cursor: usize,
     provider_anchor: usize,
+    provider_key_input: String,
+    provider_key_cursor: usize,
+    provider_key_anchor: usize,
     provider_error: Option<String>,
     session_error: Option<String>,
     // palette
@@ -119,6 +122,7 @@ impl WorkbenchView {
             speak_text: String::new(), speak_cursor: 0, speak_anchor: 0,
             session_input: String::new(), session_cursor: 0, session_anchor: 0,
             provider_input: String::new(), provider_cursor: 0, provider_anchor: 0,
+            provider_key_input: String::new(), provider_key_cursor: 0, provider_key_anchor: 0,
             provider_error: None, session_error: None,
             palette_query: String::new(), palette_cursor: 0, palette_anchor: 0, palette_selected: 0,
             transcript_scroll: ScrollHandle::new(),
@@ -196,6 +200,7 @@ impl WorkbenchView {
         Self::clamp_pair(&self.speak_text, &mut self.speak_cursor, &mut self.speak_anchor);
         Self::clamp_pair(&self.session_input, &mut self.session_cursor, &mut self.session_anchor);
         Self::clamp_pair(&self.provider_input, &mut self.provider_cursor, &mut self.provider_anchor);
+        Self::clamp_pair(&self.provider_key_input, &mut self.provider_key_cursor, &mut self.provider_key_anchor);
         Self::clamp_pair(&self.palette_query, &mut self.palette_cursor, &mut self.palette_anchor);
     }
 
@@ -205,6 +210,7 @@ impl WorkbenchView {
             ActiveInput::Speak => (&mut self.speak_text, &mut self.speak_cursor, &mut self.speak_anchor),
             ActiveInput::Session => (&mut self.session_input, &mut self.session_cursor, &mut self.session_anchor),
             ActiveInput::Provider => (&mut self.provider_input, &mut self.provider_cursor, &mut self.provider_anchor),
+            ActiveInput::ProviderKey => (&mut self.provider_key_input, &mut self.provider_key_cursor, &mut self.provider_key_anchor),
             ActiveInput::Palette => (&mut self.palette_query, &mut self.palette_cursor, &mut self.palette_anchor),
         }
     }
@@ -237,6 +243,7 @@ impl WorkbenchView {
             ActiveInput::Speak => (&self.speak_text, self.speak_cursor, self.speak_anchor),
             ActiveInput::Session => (&self.session_input, self.session_cursor, self.session_anchor),
             ActiveInput::Provider => (&self.provider_input, self.provider_cursor, self.provider_anchor),
+            ActiveInput::ProviderKey => (&self.provider_key_input, self.provider_key_cursor, self.provider_key_anchor),
             ActiveInput::Palette => (&self.palette_query, self.palette_cursor, self.palette_anchor),
         };
         let (s,e)=Self::selection(c,a)?; Some(text[s..e].to_string())
@@ -268,6 +275,9 @@ impl WorkbenchView {
     fn open_provider_modal(&mut self) {
         self.provider_input = format!("{}/{}", self.state.provider, self.state.model);
         self.provider_cursor = self.provider_input.len(); self.provider_anchor = self.provider_cursor;
+        self.provider_key_input.clear();
+        self.provider_key_cursor = 0;
+        self.provider_key_anchor = 0;
         self.provider_error = None;
         self.modal = Modal::Provider; self.active_input = ActiveInput::Provider;
     }
@@ -291,9 +301,13 @@ impl WorkbenchView {
     fn submit_provider(&mut self) {
         match parse_provider_model(&self.provider_input) {
             Ok((provider, model)) => {
+                let api_key = Some(self.provider_key_input.trim().to_string()).filter(|s| !s.is_empty());
                 self.state.provider = provider.clone();
                 if let Some(m) = &model { self.state.model = m.clone(); }
-                self.send(HarnessCommand::SetProvider { provider_id: provider, model });
+                self.send(HarnessCommand::SetProvider { provider_id: provider, model, api_key });
+                self.provider_key_input.clear();
+                self.provider_key_cursor = 0;
+                self.provider_key_anchor = 0;
                 self.state.status_line = format!("PROVIDER REQUESTED · {}/{}", self.state.provider, self.state.model);
                 self.close_modal();
             }
@@ -966,6 +980,11 @@ impl WorkbenchView {
                 let ed = self.render_editor("provider", &self.provider_input, self.provider_cursor, self.provider_anchor, "ollama/llama3.2", focused, 24.0, 48.0)
                     .on_mouse_down(MouseButton::Left, cx.listener(|v,_,_,cx|{ v.active_input=ActiveInput::Provider; cx.notify(); }));
                 p = p.child(ed);
+                p = p.child(Label::new("API KEY (optional — overrides env var)").text_color(theme::ink_muted()).text_size(px(11.0)));
+                let key_focused = self.active_input == ActiveInput::ProviderKey;
+                let key_ed = self.render_editor("provider-key", &self.provider_key_input, self.provider_key_cursor, self.provider_key_anchor, "sk-…", key_focused, 24.0, 48.0)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|v,_,_,cx|{ v.active_input=ActiveInput::ProviderKey; cx.notify(); }));
+                p = p.child(key_ed);
                 if let Some(err) = &self.provider_error { p = p.child(Label::new(err.clone()).text_color(theme::error()).text_size(px(11.0))); }
                 p = p.child(div().flex().flex_row().gap_2()
                     .child(self.button("prov-set","Set provider", true).on_mouse_down(MouseButton::Left, cx.listener(|v,_,_,cx|{ v.submit_provider(); cx.notify(); })))
@@ -1111,11 +1130,11 @@ impl WorkbenchView {
                     if let Some(item) = cx.read_from_clipboard() {
                         if let Some(text) = item.text() {
                             let mut t = text.replace("\r\n","\n").replace('\r',"\n");
-                            if matches!(self.active_input, ActiveInput::Session|ActiveInput::Provider|ActiveInput::Palette) { t = crate::editor::sanitize_single_line(&t); }
+                            if matches!(self.active_input, ActiveInput::Session|ActiveInput::Provider|ActiveInput::ProviderKey|ActiveInput::Palette) { t = crate::editor::sanitize_single_line(&t); }
                             self.insert_text(&t); cx.notify(); return;
                         }
                     }
-                    if !self.clipboard.is_empty() { let mut t=self.clipboard.clone(); if matches!(self.active_input, ActiveInput::Session|ActiveInput::Provider|ActiveInput::Palette) { t = crate::editor::sanitize_single_line(&t); } self.insert_text(&t); cx.notify(); return; }
+                    if !self.clipboard.is_empty() { let mut t=self.clipboard.clone(); if matches!(self.active_input, ActiveInput::Session|ActiveInput::Provider|ActiveInput::ProviderKey|ActiveInput::Palette) { t = crate::editor::sanitize_single_line(&t); } self.insert_text(&t); cx.notify(); return; }
                     return;
                 }
                 "backspace" => { if self.active_input != ActiveInput::None { let (buf,c,a)=self.active_buf(); let _=crate::editor::delete_word_left(buf,c,a); cx.notify(); } return; }

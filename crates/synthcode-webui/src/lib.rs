@@ -206,6 +206,8 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     .project-path { color:var(--dim); }
     .search { border-color:var(--line); border-radius:2px; background:var(--void); color:var(--text); font:9px var(--mono); }
     .search:focus,.prompt:focus { border-color:var(--cyan); }
+    .search-key { width:160px; min-width:120px; margin:0; }
+    .provider-key-indicator { display:none; color:var(--color-success); font:8px var(--mono); white-space:nowrap; margin-left:4px; }
     .list li { border-radius:1px; color:var(--muted); font:9px var(--mono); }
     .list li:hover { background:#55e7ff0b; color:var(--cyan-soft); }
     .file-icon { color:var(--cyan-dim); }
@@ -332,6 +334,8 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
       <div class="live"><span class="dot" id="connection-dot" data-state="connecting"></span><button class="btn reconnect-btn" id="reconnect-btn" title="Reconnect event stream">Connecting…</button></div>
       <div class="top-actions">
         <select id="provider" aria-label="Provider"><option value="ollama">Ollama</option><option value="llamacpp">llama.cpp</option><option value="vllm">vLLM</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option></select>
+        <span id="provider-key-indicator" class="provider-key-indicator">· key</span>
+        <input id="provider-key" class="search search-key" type="password" placeholder="API key (optional)" aria-label="Provider API key (optional)" />
         <select id="mode" aria-label="Permission mode"><option value="ask">Ask before edits</option><option value="read-only">Read only</option><option value="auto-edit">Auto edit</option><option value="trusted">Trusted</option></select>
         <button class="btn" id="undo-btn" title="Undo last edit">↶ Undo</button>
         <button class="btn" id="stop-speech-btn" title="Stop speech output">Stop speech</button>
@@ -597,16 +601,21 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     try { health = await syncHealth(); } catch (error) { showError(error); }
     $('workspace-name').textContent = `WORKSPACE / ${location.hostname === '127.0.0.1' ? 'LOCAL SESSION' : location.hostname}`;
     $('project-path').textContent = 'LOCAL WORKSPACE';
-    $('provider').onchange = async (e) => {
+    const submitProvider = async () => {
       const previous = health.provider;
+      const key = $('provider-key').value.trim();
       try {
-        await sendCmd({ type: 'set_provider', provider_id: e.target.value, model: null });
+        await sendCmd({ type: 'set_provider', provider_id: $('provider').value, model: null, api_key: key ? key : null });
         await syncHealth();
       } catch (error) {
         try { await syncHealth(); } catch (_) { $('provider').value = previous; }
         showError(error);
       }
     };
+    $('provider').onchange = submitProvider;
+    $('provider-key').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); submitProvider(); }
+    });
     $('mode').onchange = async (e) => {
       const previous = health.mode || 'ask';
       try {
@@ -806,11 +815,14 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
           }
         } else if (msg.type === 'provider_changed') {
           if (msg.provider_id) $('provider').value = msg.provider_id;
+          const keyInd = $('provider-key-indicator');
+          if (keyInd) keyInd.style.display = msg.has_api_key === true ? 'inline' : 'none';
+          const keyNote = msg.has_api_key === true ? ' · key' : '';
           if (msg.model) {
             $('model-pill').textContent = msg.model;
-            $('session-sub').textContent = `${msg.provider_id || $('provider').value || 'provider'} · ${msg.model}`;
+            $('session-sub').textContent = `${msg.provider_id || $('provider').value || 'provider'} · ${msg.model}${keyNote}`;
           }
-          $('status').textContent = `Provider: ${msg.provider_id || ''}${msg.model ? '/' + msg.model : ''}`;
+          $('status').textContent = `Provider: ${msg.provider_id || ''}${msg.model ? '/' + msg.model : ''}${keyNote}`;
         } else if (msg.type === 'turn_finished') {
           $('status').textContent = `${msg.stats.tool_calls} tool calls · ${msg.stats.duration_ms} ms`;
           $('session-sub').textContent = msg.summary || 'Session ready';
@@ -1742,7 +1754,7 @@ mod tests {
             }],
         });
         hub.push_event(HarnessEvent::ModeChanged { mode: synthcode_channels::Mode::AutoEdit });
-        hub.push_event(HarnessEvent::ProviderChanged { provider_id: "openai".into(), model: "gpt-5".into() });
+        hub.push_event(HarnessEvent::ProviderChanged { provider_id: "openai".into(), model: "gpt-5".into(), has_api_key: Some(true) });
 
         let mut cursor = 0u64;
         let sse = hub.read_sse_from(&mut cursor);
@@ -1755,6 +1767,7 @@ mod tests {
         assert!(sse.contains("\"type\":\"provider_changed\""));
         assert!(sse.contains("\"provider_id\":\"openai\""));
         assert!(sse.contains("\"model\":\"gpt-5\""));
+        assert!(sse.contains("\"has_api_key\":true"));
 
         // UI handlers present
         assert!(INDEX_HTML.contains("msg.type === 'session_loaded'"));
@@ -1762,6 +1775,32 @@ mod tests {
         assert!(INDEX_HTML.contains("msg.type === 'provider_changed'"));
         assert!(INDEX_HTML.contains("VOICE ERROR"));
         assert!(INDEX_HTML.contains("STT ERROR"));
+        assert!(INDEX_HTML.contains("provider-key-indicator"));
+    }
+
+    #[test]
+    fn set_provider_json_with_api_key_deserializes() {
+        let cmd: HarnessCommand = serde_json::from_str(
+            r#"{"type":"set_provider","provider_id":"openai","model":"gpt-5","api_key":"sk-test"}"#,
+        )
+        .unwrap();
+        match cmd {
+            HarnessCommand::SetProvider { provider_id, model, api_key } => {
+                assert_eq!(provider_id, "openai");
+                assert_eq!(model.as_deref(), Some("gpt-5"));
+                assert_eq!(api_key.as_deref(), Some("sk-test"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let cmd2: HarnessCommand = serde_json::from_str(
+            r#"{"type":"set_provider","provider_id":"openai","model":"gpt-5","api_key":null}"#,
+        )
+        .unwrap();
+        match cmd2 {
+            HarnessCommand::SetProvider { api_key, .. } => assert_eq!(api_key, None),
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]

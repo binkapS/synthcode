@@ -53,6 +53,9 @@ pub struct Harness {
     provider: Box<dyn LlmProvider>,
     turn_counter: u64,
     depth: usize,
+    /// Inline API key set via `SetProvider` command or config. Takes precedence
+    /// over the provider's env-var key for the duration of this harness instance.
+    session_api_key: Option<String>,
     #[cfg(feature = "mcp")]
     mcp_clients: Arc<Mutex<Vec<(String, synthcode_mcp::McpClient)>>>,
     #[cfg(feature = "mcp")]
@@ -253,6 +256,7 @@ impl Harness {
             provider,
             turn_counter: 0,
             depth: 0,
+            session_api_key: None,
             mcp_clients,
             mcp_tools,
         })
@@ -284,6 +288,7 @@ impl Harness {
             provider,
             turn_counter: 0,
             depth: 0,
+            session_api_key: None,
         })
     }
 
@@ -392,10 +397,18 @@ impl Harness {
         &mut self,
         provider_id: &str,
         model_override: Option<&str>,
+        api_key_override: Option<&str>,
     ) -> Result<(), synthcode_config::ConfigError> {
-        let resolved = self
+        let mut resolved = self
             .config
             .resolve_provider(Some(provider_id), model_override)?;
+        let key = api_key_override
+            .filter(|v| !v.trim().is_empty())
+            .map(str::to_string);
+        if let Some(k) = &key {
+            resolved.api_key = Some(k.clone());
+        }
+        self.session_api_key = key;
         self.provider = build_provider(&resolved);
         Ok(())
     }
@@ -430,6 +443,7 @@ impl Harness {
         }
         self.messages = messages;
         self.turn_counter = 0;
+        self.session_api_key = None;
         Ok(entries)
     }
 
@@ -1600,6 +1614,7 @@ data: {\"type\":\"message_stop\"}\n";
                 base_url: format!("http://{addr}/v1"),
                 model: "mock-coder".to_string(),
                 api_key_env: None,
+                api_key: None,
                 context_window: Some(16_384),
                 extra_headers: std::collections::BTreeMap::new(),
             },
@@ -1719,5 +1734,17 @@ data: {\"type\":\"message_stop\"}\n";
         let bounded = bounded_journal_text(&tool_call, 2000);
         assert!(bounded.chars().count() <= 2000 + "... [truncated]".chars().count());
         assert!(bounded.contains("[truncated]"));
+    }
+
+    #[test]
+    fn set_provider_with_api_key_override_stores_session_key() {
+        let mut h = Harness::new(Config::default(), PathBuf::from("."), None, None).unwrap();
+        h.set_provider("openai", Some("gpt-5"), Some("sk-test-key"))
+            .expect("set provider with key");
+        assert_eq!(h.session_api_key.as_deref(), Some("sk-test-key"));
+
+        h.set_provider("openai", None, None)
+            .expect("set provider without key");
+        assert_eq!(h.session_api_key, None);
     }
 }

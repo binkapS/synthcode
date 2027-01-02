@@ -247,6 +247,15 @@ pub fn parse_provider_model(input: &str) -> Result<(String, Option<String>), Str
     Ok((provider.to_string(), Some(model.to_string())))
 }
 
+pub fn build_set_provider_command(
+    provider_input: &str,
+    provider_key_input: &str,
+) -> Result<synthcode_channels::HarnessCommand, String> {
+    let (provider_id, model) = parse_provider_model(provider_input)?;
+    let api_key = Some(provider_key_input.trim().to_string()).filter(|s| !s.is_empty());
+    Ok(synthcode_channels::HarnessCommand::SetProvider { provider_id, model, api_key })
+}
+
 pub fn normalize_session_id(input: &str) -> Result<String, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() { return Err("Session id cannot be empty".into()); }
@@ -611,11 +620,16 @@ impl GuiWorkbenchState {
                 self.status_line = format!("MODE · {:?}", self.mode).to_uppercase();
                 self.push_system(format!("Mode changed to {:?}", self.mode));
             }
-            HarnessEvent::ProviderChanged { provider_id, model } => {
+            HarnessEvent::ProviderChanged { provider_id, model, has_api_key } => {
                 self.provider = provider_id.clone();
                 self.model = model.clone();
-                self.status_line = format!("PROVIDER · {provider_id}/{model}");
-                self.push_system(format!("Provider changed to {provider_id}/{model}"));
+                let key_note = match has_api_key {
+                    Some(true) => " · key set",
+                    Some(false) => " · no key",
+                    None => "",
+                };
+                self.status_line = format!("PROVIDER · {provider_id}/{model}{key_note}");
+                self.push_system(format!("Provider changed to {provider_id}/{model}{key_note}"));
             }
             HarnessEvent::Error { code, message, recoverable } => {
                 self.push_error(code.clone(), message.clone(), *recoverable);
@@ -1150,10 +1164,32 @@ mod tests {
         let mut gui = GuiWorkbenchState::new(".", "oldp", "oldm");
         gui.apply_event(&HarnessEvent::ModeChanged { mode: synthcode_channels::Mode::AutoEdit });
         assert_eq!(gui.mode, PermissionMode::AutoEdit);
-        gui.apply_event(&HarnessEvent::ProviderChanged { provider_id: "openai".into(), model: "gpt-5".into() });
+        gui.apply_event(&HarnessEvent::ProviderChanged { provider_id: "openai".into(), model: "gpt-5".into(), has_api_key: Some(true) });
         assert_eq!(gui.provider, "openai");
         assert_eq!(gui.model, "gpt-5");
         assert!(gui.status_line.contains("openai/gpt-5"));
+        assert!(gui.status_line.contains("key set"));
+    }
+
+    #[test]
+    fn provider_key_included_in_set_provider_command() {
+        let cmd = build_set_provider_command("openai/gpt-5", "sk-test").expect("command");
+        match cmd {
+            synthcode_channels::HarnessCommand::SetProvider { provider_id, model, api_key } => {
+                assert_eq!(provider_id, "openai");
+                assert_eq!(model.as_deref(), Some("gpt-5"));
+                assert_eq!(api_key.as_deref(), Some("sk-test"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cmd2 = build_set_provider_command("openai/gpt-5", "   ").expect("command");
+        match cmd2 {
+            synthcode_channels::HarnessCommand::SetProvider { api_key, .. } => {
+                assert_eq!(api_key, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

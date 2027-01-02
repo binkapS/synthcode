@@ -122,6 +122,7 @@ impl Default for ProvidersConfig {
                 base_url: "https://api.openai.com/v1".to_string(),
                 model: "gpt-5".to_string(),
                 api_key_env: Some("OPENAI_API_KEY".to_string()),
+                api_key: None,
                 context_window: Some(128_000),
                 extra_headers: BTreeMap::new(),
             },
@@ -129,6 +130,7 @@ impl Default for ProvidersConfig {
                 base_url: "https://api.anthropic.com/v1/messages".to_string(),
                 model: "claude-sonnet-4".to_string(),
                 api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
+                api_key: None,
                 context_window: Some(200_000),
                 extra_headers: BTreeMap::new(),
             },
@@ -136,6 +138,7 @@ impl Default for ProvidersConfig {
                 base_url: "http://127.0.0.1:11434/v1".to_string(),
                 model: "qwen2.5-coder:14b".to_string(),
                 api_key_env: None,
+                api_key: None,
                 context_window: Some(32_768),
                 extra_headers: BTreeMap::new(),
             },
@@ -143,6 +146,7 @@ impl Default for ProvidersConfig {
                 base_url: "http://127.0.0.1:8080/v1".to_string(),
                 model: "local-model".to_string(),
                 api_key_env: None,
+                api_key: None,
                 context_window: Some(32_768),
                 extra_headers: BTreeMap::new(),
             },
@@ -150,6 +154,7 @@ impl Default for ProvidersConfig {
                 base_url: "http://127.0.0.1:8000/v1".to_string(),
                 model: "Qwen/Qwen2.5-Coder-32B-Instruct".to_string(),
                 api_key_env: None,
+                api_key: None,
                 context_window: Some(65_536),
                 extra_headers: BTreeMap::new(),
             },
@@ -164,6 +169,9 @@ pub struct EndpointConfig {
     pub base_url: String,
     pub model: String,
     pub api_key_env: Option<String>,
+    /// Inline API key. Takes precedence over `api_key_env` when set.
+    /// Read from `~/.config/synthcode/config.toml` or `.synthcode.toml`.
+    pub api_key: Option<String>,
     pub context_window: Option<usize>,
     pub extra_headers: BTreeMap<String, String>,
 }
@@ -174,6 +182,7 @@ impl Default for EndpointConfig {
             base_url: "http://127.0.0.1:8080/v1".to_string(),
             model: "local-model".to_string(),
             api_key_env: None,
+            api_key: None,
             context_window: None,
             extra_headers: BTreeMap::new(),
         }
@@ -342,6 +351,14 @@ impl Config {
         if let Ok(off) = env::var("SYNTHCODE_OFFLINE") {
             self.voice.offline = matches!(off.trim(), "1" | "true" | "TRUE" | "yes");
         }
+        if let Ok(k) = env::var("SYNTHCODE_API_KEY")
+            && !k.trim().is_empty()
+        {
+            let target = self.provider.default.clone();
+            if let Some(ep) = self.endpoint_mut(&target) {
+                ep.api_key = Some(k.trim().to_string());
+            }
+        }
     }
 
     pub fn resolve_provider(
@@ -368,10 +385,15 @@ impl Config {
         };
 
         let api_key = ep
-            .api_key_env
-            .as_deref()
-            .and_then(|var| env::var(var).ok())
-            .filter(|v| !v.trim().is_empty());
+            .api_key
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                ep.api_key_env
+                    .as_deref()
+                    .and_then(|var| std::env::var(var).ok())
+                    .filter(|v| !v.trim().is_empty())
+            });
 
         Ok(ResolvedProvider {
             id: id.to_string(),
@@ -573,6 +595,7 @@ mod tests {
                 base_url: "https://internal.example/v1/".to_string(),
                 model: "coder-32b".to_string(),
                 api_key_env: None,
+                api_key: None,
                 context_window: Some(65_536),
                 extra_headers: BTreeMap::new(),
             },
@@ -779,5 +802,55 @@ max_command_output_bytes = "big"
         assert_eq!(parse_voice_verbosity("summary"), Some(VoiceVerbosity::Summary));
         assert_eq!(parse_voice_verbosity("full"), Some(VoiceVerbosity::Full));
         assert_eq!(parse_voice_verbosity("loud"), None);
+    }
+
+    #[test]
+    fn endpoint_config_with_inline_api_key_parses() {
+        let raw = r#"
+base_url = "https://api.openai.com/v1"
+model = "gpt-5"
+api_key = "sk-123"
+"#;
+        let ep: EndpointConfig = toml::from_str(raw).expect("parse");
+        assert_eq!(ep.api_key.as_deref(), Some("sk-123"));
+    }
+
+    #[test]
+    fn endpoint_config_without_api_key_gets_none() {
+        let ep = EndpointConfig::default();
+        assert_eq!(ep.api_key, None);
+    }
+
+    #[test]
+    fn apply_env_synthesis_code_api_key_sets_default_provider_key() {
+        let mut cfg = Config::default();
+        cfg.provider.default = "openai".to_string();
+        // SAFETY: test-only env var mutation; value is unique.
+        unsafe { std::env::set_var("SYNTHCODE_API_KEY", "sk-from-env"); }
+        cfg.apply_env();
+        unsafe { std::env::remove_var("SYNTHCODE_API_KEY"); }
+        assert_eq!(cfg.provider.openai.api_key.as_deref(), Some("sk-from-env"));
+    }
+
+    #[test]
+    fn resolve_provider_prefers_inline_key_over_env() {
+        let mut cfg = Config::default();
+        cfg.provider.openai.api_key = Some("inline".to_string());
+        cfg.provider.openai.api_key_env = Some("SYNTHCODE_TEST_FAKE_VAR_PREF".to_string());
+        unsafe { std::env::set_var("SYNTHCODE_TEST_FAKE_VAR_PREF", "env-value"); }
+        let resolved = cfg.resolve_provider(Some("openai"), None).expect("resolve");
+        unsafe { std::env::remove_var("SYNTHCODE_TEST_FAKE_VAR_PREF"); }
+        assert_eq!(resolved.api_key.as_deref(), Some("inline"));
+    }
+
+    #[test]
+    fn resolve_provider_falls_back_to_env_when_no_inline() {
+        let mut cfg = Config::default();
+        cfg.provider.openai.api_key = None;
+        cfg.provider.openai.api_key_env = Some("SYNTHCODE_TEST_FAKE_VAR_FALLBACK".to_string());
+        unsafe { std::env::set_var("SYNTHCODE_TEST_FAKE_VAR_FALLBACK", "env-secret"); }
+        let resolved = cfg.resolve_provider(Some("openai"), None).expect("resolve");
+        unsafe { std::env::remove_var("SYNTHCODE_TEST_FAKE_VAR_FALLBACK"); }
+        assert_eq!(resolved.api_key.as_deref(), Some("env-secret"));
     }
 }

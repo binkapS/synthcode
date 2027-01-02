@@ -184,8 +184,13 @@ impl VoiceRuntime {
                 self.event_tx.emit(HarnessEvent::ModeChanged { mode: *mode });
                 true
             }
-            HarnessCommand::SetProvider { provider_id, model } => {
-                if let Err(e) = harness.set_provider(provider_id, model.as_deref()) {
+            HarnessCommand::SetProvider {
+                provider_id,
+                model,
+                api_key,
+            } => {
+                let key = api_key.as_deref().filter(|v| !v.trim().is_empty());
+                if let Err(e) = harness.set_provider(provider_id, model.as_deref(), key) {
                     self.event_tx.emit(HarnessEvent::Error {
                         code: "provider_err".to_string(),
                         message: e.to_string(),
@@ -193,9 +198,11 @@ impl VoiceRuntime {
                     });
                 }
                 let (pid, pmodel) = harness.provider_info();
+                let has_key = key.is_some();
                 self.event_tx.emit(HarnessEvent::ProviderChanged {
                     provider_id: pid.to_string(),
                     model: pmodel.to_string(),
+                    has_api_key: if has_key { Some(true) } else { None },
                 });
                 true
             }
@@ -1096,14 +1103,15 @@ mod tests {
         let mut h = test_harness();
         let before = h.provider_info();
         let before = (before.0.to_string(), before.1.to_string());
-        let handled = rt.handle(&HarnessCommand::SetProvider { provider_id: "nope".into(), model: None }, &mut h);
+        let handled = rt.handle(&HarnessCommand::SetProvider { provider_id: "nope".into(), model: None, api_key: None }, &mut h);
         assert!(handled);
         let evts = recv_events(&rx);
         assert!(evts.iter().any(|e| matches!(e, HarnessEvent::Error { code, recoverable: true, .. } if code == "provider_err")));
         match evts.last().unwrap() {
-            HarnessEvent::ProviderChanged { provider_id, model } => {
+            HarnessEvent::ProviderChanged { provider_id, model, has_api_key } => {
                 assert_eq!(provider_id, &before.0);
                 assert_eq!(model, &before.1);
+                assert_eq!(*has_api_key, None);
             }
             other => panic!("expected ProviderChanged, got {other:?}"),
         }
@@ -1409,6 +1417,36 @@ mod tests {
     }
 
     #[test]
+    fn set_provider_with_api_key_emits_has_api_key_true() {
+        let cfg = Config::default();
+        let paths = temp_paths("provider_key");
+        let (mut rt, rx) = runtime_with_channel(VoiceRuntimeMode::LocalPlayback, &cfg, paths);
+        let mut h = test_harness();
+        let handled = rt.handle(
+            &HarnessCommand::SetProvider {
+                provider_id: "openai".into(),
+                model: Some("gpt-5".into()),
+                api_key: Some("sk-test".into()),
+            },
+            &mut h,
+        );
+        assert!(handled);
+        let evts = recv_events(&rx);
+        match evts.last().unwrap() {
+            HarnessEvent::ProviderChanged {
+                provider_id,
+                model,
+                has_api_key,
+            } => {
+                assert_eq!(provider_id, "openai");
+                assert_eq!(model, "gpt-5");
+                assert_eq!(*has_api_key, Some(true));
+            }
+            other => panic!("expected ProviderChanged, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn set_provider_success_emits_provider_changed() {
         let cfg = Config::default();
         let paths = temp_paths("provider_ok");
@@ -1422,6 +1460,7 @@ mod tests {
             &HarnessCommand::SetProvider {
                 provider_id: pid.clone(),
                 model: Some(model.clone()),
+                api_key: None,
             },
             &mut h,
         );
@@ -1432,9 +1471,11 @@ mod tests {
             HarnessEvent::ProviderChanged {
                 provider_id,
                 model: m,
+                has_api_key,
             } => {
                 assert_eq!(provider_id, &pid);
                 assert_eq!(m, &model);
+                assert_eq!(*has_api_key, None);
             }
             other => panic!("expected ProviderChanged, got {other:?}"),
         }

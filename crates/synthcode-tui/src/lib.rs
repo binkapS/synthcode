@@ -211,6 +211,7 @@ pub fn commands_for_action(
         "set_provider" => vec![HarnessCommand::SetProvider {
             provider_id: state.provider.clone(),
             model: Some(state.model.clone()),
+            api_key: None,
         }],
         "new_session" => vec![HarnessCommand::NewSession],
         "load_session" => {
@@ -281,6 +282,18 @@ pub fn next_mode(mode: PermissionMode) -> PermissionMode {
         PermissionMode::AutoEdit => PermissionMode::Trusted,
         PermissionMode::Trusted => PermissionMode::ReadOnly,
     }
+}
+
+pub fn parse_provider_input(raw: &str) -> Result<(String, String, Option<String>), String> {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.splitn(3, '/');
+    let provider_id = parts.next().unwrap_or("").trim().to_string();
+    let model = parts.next().unwrap_or("").trim().to_string();
+    let api_key = parts.next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if provider_id.is_empty() || model.is_empty() {
+        return Err("invalid provider/model (use provider_id/model)".to_string());
+    }
+    Ok((provider_id, model, api_key))
 }
 
 
@@ -380,6 +393,8 @@ pub struct TuiState {
     pub command_palette: CommandPaletteState,
     pub provider_input: String,
     pub provider_cursor: usize,
+    pub provider_key_input: String,
+    pub provider_key_cursor: usize,
     pub session_input: String,
     pub session_cursor: usize,
     pub speak_input: String,
@@ -432,6 +447,8 @@ impl TuiState {
             command_palette: CommandPaletteState::default(),
             provider_input: String::new(),
             provider_cursor: 0,
+            provider_key_input: String::new(),
+            provider_key_cursor: 0,
             session_input: String::new(),
             session_cursor: 0,
             speak_input: String::new(),
@@ -648,11 +665,12 @@ impl TuiState {
                 self.status_line = format!("READY: mode {:?}", self.mode);
                 self.timeline.push(TimelineItem::new("system", format!("Mode changed to {:?}", self.mode)));
             }
-            HarnessEvent::ProviderChanged { provider_id, model } => {
+            HarnessEvent::ProviderChanged { provider_id, model, has_api_key } => {
                 self.provider = provider_id.clone();
                 self.model = model.clone();
-                self.status_line = format!("READY: provider {provider_id}/{model}");
-                self.timeline.push(TimelineItem::new("system", format!("Provider changed to {provider_id}/{model}")));
+                let key_note = if *has_api_key == Some(true) { " · key" } else { "" };
+                self.status_line = format!("READY: provider {provider_id}/{model}{key_note}");
+                self.timeline.push(TimelineItem::new("system", format!("Provider changed to {provider_id}/{model}{key_note}")));
             }
             HarnessEvent::Error {
                 code,
@@ -789,7 +807,9 @@ impl TuiState {
         self.input_mode = InputMode::ProviderInput;
         self.provider_input = format!("{}/{}", self.provider, self.model);
         self.provider_cursor = self.provider_input.len();
-        self.status_line = "SET PROVIDER: enter provider_id/model".to_string();
+        self.provider_key_input.clear();
+        self.provider_key_cursor = 0;
+        self.status_line = "SET PROVIDER: enter provider_id/model [key]".to_string();
     }
 
     pub fn open_session_load_input(&mut self) {
@@ -2705,20 +2725,21 @@ pub mod terminal_ui {
                                     KeyCode::End => state.input_move_end(),
                                     KeyCode::Enter => {
                                         let raw = state.provider_input.trim().to_string();
-                                        if let Some((provider_id, model)) = raw.split_once('/') {
-                                            let provider_id = provider_id.trim().to_string();
-                                            let model = model.trim().to_string();
-                                            if !provider_id.is_empty() && !model.is_empty() {
+                                        match parse_provider_input(&raw) {
+                                            Ok((provider_id, model, api_key)) => {
                                                 state.provider = provider_id.clone();
                                                 state.model = model.clone();
-                                                let _ = handle.cmd_tx.send(HarnessCommand::SetProvider { provider_id, model: Some(model) });
+                                                let _ = handle.cmd_tx.send(HarnessCommand::SetProvider {
+                                                    provider_id,
+                                                    model: Some(model),
+                                                    api_key,
+                                                });
                                                 state.status_line = format!("READY: provider set: {}/{}", state.provider, state.model);
                                                 state.close_overlay();
-                                            } else {
-                                                state.status_line = "ERROR: invalid provider/model (use provider_id/model)".to_string();
                                             }
-                                        } else {
-                                            state.status_line = "ERROR: invalid provider/model (use provider_id/model)".to_string();
+                                            Err(e) => {
+                                                state.status_line = format!("ERROR: {e}");
+                                            }
                                         }
                                     }
                                     KeyCode::Char(ch) if !ctrl => state.input_insert_char(ch),
@@ -3291,9 +3312,10 @@ mod tests {
         let cmds = commands_for_action(&st, "set_provider");
         assert_eq!(cmds.len(), 1);
         match &cmds[0] {
-            HarnessCommand::SetProvider { provider_id, model } => {
+            HarnessCommand::SetProvider { provider_id, model, api_key } => {
                 assert_eq!(provider_id, "openai");
                 assert_eq!(model.as_deref(), Some("gpt-5"));
+                assert!(api_key.is_none());
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -3741,9 +3763,25 @@ mod tests {
 
         st.apply_event(&HarnessEvent::ModeChanged { mode: synthcode_channels::Mode::Trusted });
         assert_eq!(st.mode, PermissionMode::Trusted);
-        st.apply_event(&HarnessEvent::ProviderChanged { provider_id: "anthropic".into(), model: "claude".into() });
+        st.apply_event(&HarnessEvent::ProviderChanged { provider_id: "anthropic".into(), model: "claude".into(), has_api_key: None });
         assert_eq!(st.provider, "anthropic");
         assert_eq!(st.model, "claude");
+    }
+
+    #[test]
+    fn provider_input_with_key_parses_api_key() {
+        let (provider, model, api_key) = parse_provider_input("openai/gpt-5/sk-test-key").expect("parse");
+        assert_eq!(provider, "openai");
+        assert_eq!(model, "gpt-5");
+        assert_eq!(api_key.as_deref(), Some("sk-test-key"));
+    }
+
+    #[test]
+    fn provider_input_without_key_has_none_api_key() {
+        let (provider, model, api_key) = parse_provider_input("openai/gpt-5").expect("parse");
+        assert_eq!(provider, "openai");
+        assert_eq!(model, "gpt-5");
+        assert_eq!(api_key, None);
     }
 
     #[test]

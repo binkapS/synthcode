@@ -51,6 +51,9 @@ pub enum HarnessCommand {
     SetProvider {
         provider_id: String,
         model: Option<String>,
+        /// Optional inline API key. When set, takes precedence over env vars for this session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_key: Option<String>,
     },
     StopSubagent {
         subagent_id: String,
@@ -182,6 +185,10 @@ pub enum HarnessEvent {
     ProviderChanged {
         provider_id: String,
         model: String,
+        /// Whether an API key is present for this provider (never exposes the key itself).
+        /// `Some(true)` = key present, `Some(false)` = no key, `None` = unknown (local provider).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        has_api_key: Option<bool>,
     },
     Error {
         code: String,
@@ -283,15 +290,48 @@ mod tests {
         let evt = HarnessEvent::ProviderChanged {
             provider_id: "openai".into(),
             model: "gpt-5".into(),
+            has_api_key: Some(true),
         };
         let raw = serde_json::to_string(&evt).unwrap();
         let parsed: HarnessEvent = serde_json::from_str(&raw).unwrap();
         match parsed {
-            HarnessEvent::ProviderChanged { provider_id, model } => {
+            HarnessEvent::ProviderChanged { provider_id, model, has_api_key } => {
                 assert_eq!(provider_id, "openai");
                 assert_eq!(model, "gpt-5");
+                assert_eq!(has_api_key, Some(true));
             }
             other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_provider_command_json_roundtrip() {
+        let cmd = HarnessCommand::SetProvider {
+            provider_id: "openai".into(),
+            model: Some("gpt-5".into()),
+            api_key: Some("sk-test".into()),
+        };
+        let raw = serde_json::to_string(&cmd).unwrap();
+        let parsed: HarnessCommand = serde_json::from_str(&raw).unwrap();
+        match parsed {
+            HarnessCommand::SetProvider { provider_id, model, api_key } => {
+                assert_eq!(provider_id, "openai");
+                assert_eq!(model.as_deref(), Some("gpt-5"));
+                assert_eq!(api_key.as_deref(), Some("sk-test"));
+            }
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+
+        // backward-compat: missing api_key/has_api_key defaults
+        let legacy = r#"{"type":"set_provider","provider_id":"ollama","model":null}"#;
+        let parsed: HarnessCommand = serde_json::from_str(legacy).unwrap();
+        match parsed {
+            HarnessCommand::SetProvider { provider_id, model, api_key } => {
+                assert_eq!(provider_id, "ollama");
+                assert_eq!(model, None);
+                assert_eq!(api_key, None);
+            }
+            other => panic!("unexpected cmd: {other:?}"),
         }
     }
 

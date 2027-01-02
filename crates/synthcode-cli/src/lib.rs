@@ -883,7 +883,7 @@ fn spawn_harness_worker(
 }
 
 /// Maps a per-prompt `SubmitPrompt` mode override onto the harness permission mode.
-#[cfg(any(test, feature = "tui", feature = "gui"))]
+#[cfg(any(test, feature = "tui", feature = "gui", feature = "webui"))]
 fn mode_override_to_permission(m: synthcode_channels::Mode) -> PermissionMode {
     match m {
         synthcode_channels::Mode::ReadOnly => PermissionMode::ReadOnly,
@@ -902,7 +902,7 @@ fn mode_override_to_permission(m: synthcode_channels::Mode) -> PermissionMode {
 /// call `restore_mode` with the returned `prev_mode` + `active` after the
 /// turn — on every exit path — so the override (e.g. a one-off `Trusted`)
 /// cannot leak into subsequent turns.
-#[cfg(any(test, feature = "tui", feature = "gui"))]
+#[cfg(any(test, feature = "tui", feature = "gui", feature = "webui"))]
 fn apply_mode_override(
     harness: &mut Harness,
     mode: Option<synthcode_channels::Mode>,
@@ -917,7 +917,7 @@ fn apply_mode_override(
 
 /// Restores the pre-override mode captured by `apply_mode_override`. No-op
 /// when no override was active.
-#[cfg(any(test, feature = "tui", feature = "gui"))]
+#[cfg(any(test, feature = "tui", feature = "gui", feature = "webui"))]
 fn restore_mode(harness: &mut Harness, prev: PermissionMode, active: bool) {
     if active {
         harness.mode = prev;

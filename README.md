@@ -9,10 +9,11 @@ Licensed under **Apache-2.0**.
 - **Code Editing First:** Workspace path confinement (symlink-safe), atomic writes, unified diff `apply_patch`, exact-match `edit_file`, pre-edit undo snapshots (works on untracked files), read-only `git_ops`, and bounded directory/code search.
 - **Subagents:** `spawn_subagent`, `send_to_subagent`, `list_subagents`, and `stop_subagent` with isolated context, permission capping, depth/concurrency limits, file-level write locks by default, and **opt-in `git worktree` isolation**.
 - **LLM Providers:**
-  - **OpenAI** (`OPENAI_API_KEY`)
-  - **Anthropic** native Messages API (`ANTHROPIC_API_KEY`)
-  - **Local:** Ollama (`127.0.0.1:11434/v1`), `llama.cpp` (`127.0.0.1:8080/v1`), vLLM (`127.0.0.1:8000/v1`)
+  - **OpenAI** (`OPENAI_API_KEY` or `SYNTHCODE_API_KEY`)
+  - **Anthropic** native Messages API (`ANTHROPIC_API_KEY` or `SYNTHCODE_API_KEY`)
+  - **Local:** Ollama (`127.0.0.1:11434/v1`), `llama.cpp` (`127.0.0.1:8080/v1`), vLLM (`127.0.0.1:8000/v1`) — no key needed
   - **Custom** OpenAI-compatible endpoints (`[provider.custom.<name>]`)
+  - **Inline key** via config file (`api_key = "sk-…"`) or in the GUI provider modal / TUI input (`provider_id/model/api_key`)
 - **Local Voice I/O:**
   - **TTS:** [`gradium/phonon-31m-en`](https://huggingface.co/gradium/phonon-31m-en) via pure-Rust `ptts` (`--features phonon-native`), plus optional `llama-tts` GGUF sidecar and browsable [`gradium/phonon-voices`](https://huggingface.co/gradium/phonon-voices) catalog (**default: `Zoey`**).
   - **STT:** **Moonshine** ONNX (`moonshine-rs`, **default: `moonshine-base`**) with pure-Rust 16 kHz resampler, energy VAD, and instant `BargeInController` cancellation.
@@ -60,6 +61,31 @@ cargo run -- voice download --voice Zoey
 
 # Run a prompt against your configured provider
 cargo run -- --provider ollama "summarize Cargo.toml"
+```
+
+## Provider & API Key Setup
+
+Three ways to configure a provider, in order of precedence:
+
+1. **Inline key in config file** — set `api_key` in `~/.config/synthcode/config.toml`:
+   ```toml
+   [provider.openai]
+   base_url = "https://api.openai.com/v1"
+   model    = "gpt-5"
+   api_key  = "sk-…"          # inline key; no env var needed
+   ```
+2. **Environment variable** — `SYNTHCODE_API_KEY` overrides the key for the
+   default provider at runtime; per-provider env vars (`OPENAI_API_KEY`,
+   `ANTHROPIC_API_KEY`, etc.) still work as before.
+3. **UI / CLI** — the GUI provider modal and TUI `Ctrl+L` input accept an
+   optional inline key: `provider_id/model/api_key`. The key applies for the
+   current session only and is never persisted.
+
+To switch the active provider without touching config:
+```bash
+export SYNTHCODE_PROVIDER=openai
+export SYNTHCODE_MODEL=gpt-5
+export SYNTHCODE_API_KEY=sk-…   # or OPENAI_API_KEY
 ```
 
 ## Optional Cargo Features
