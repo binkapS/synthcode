@@ -285,6 +285,7 @@ pub fn next_mode(mode: PermissionMode) -> PermissionMode {
 
 
 
+#[cfg(any(feature = "terminal", test))]
 pub(crate) fn normalize_subagent_status(status: &str) -> (&'static str, &'static str) {
     let s = status.trim().to_lowercase();
     match s.as_str() {
@@ -296,6 +297,7 @@ pub(crate) fn normalize_subagent_status(status: &str) -> (&'static str, &'static
     }
 }
 
+#[cfg(any(feature = "terminal", test))]
 pub(crate) fn subagent_is_running(status: &str) -> bool {
     matches!(status.trim().to_lowercase().as_str(), "running" | "pending")
 }
@@ -3560,6 +3562,12 @@ mod tests {
         assert!(super::subagent_is_running("Running"));
         assert!(super::subagent_is_running("pending"));
         assert!(!super::subagent_is_running("Completed"));
+        assert_eq!(super::normalize_subagent_status("Running"), ("RUNNING", "running"));
+        assert_eq!(super::normalize_subagent_status("pending"), ("RUNNING", "running"));
+        assert_eq!(super::normalize_subagent_status("done"), ("COMPLETED", "completed"));
+        assert_eq!(super::normalize_subagent_status("failed"), ("FAILED", "failed"));
+        assert_eq!(super::normalize_subagent_status("CANCELLED"), ("STOPPED", "stopped"));
+        assert_eq!(super::normalize_subagent_status("mystery"), ("NOTE", "note"));
     }
 
     #[test]
